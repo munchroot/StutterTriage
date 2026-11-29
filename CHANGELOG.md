@@ -7,7 +7,7 @@
 
 ## v1.2.0 · 性能优化（计时埋点 + P0/P1 优化）
 
-> 先跑分再动手：新增计时埋点（默认关闭），再做 P0/P1 优化。诊断口径不变，名字仍叫 StutterTriage。
+> 本版本新增计时埋点（默认关闭），完成 P0/P1 性能优化；诊断口径不变。
 
 ### 新增
 - **计时埋点**：新增 `stuttertriage/timing.py`，给 `inspect` / `window_stats` / `update_series` / `assemble` / `_refresh_processes` 加轻量耗时统计；默认关闭，环境变量 `STUTTERTRIAGE_TIMING=1` 才开启，统计写进现有诊断日志。
