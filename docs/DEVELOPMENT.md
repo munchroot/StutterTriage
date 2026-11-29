@@ -117,7 +117,7 @@ pwsh -File scripts\test.ps1 -Python F:\Tools\_build_env\stuttertriage_venv\Scrip
 | `test_static_integrity.py` | core | 拆分不变量：无漏 import / 无冻结常量 / 主题广播 / 路径来源 / 随包 PresentMon |
 | `test_plain_and_stats.py` | core | 小白话术映射 + 帧率口径 + 评级 + 阈值广播 |
 | `test_swap_evidence.py` | core | 交换证据链判定 + perfmon CSV 解析/时间对齐 + 导出列契约 |
-| `test_aiask.py` | core | 一键问 AI：桌面路径 / 提示词内容 / 弹窗复制 / 点击端到端 |
+| `test_aiask.py` | core | 一键问 AI：桌面路径 / 提示词内容 / 弹窗复制 / 点击端到端（问 AI 不落盘） |
 | `test_target_select.py` | core | 多选游戏 / 手动添加 / 桌面帧过滤 / 浮窗与设置卡片接线 |
 | `test_float_window.py` | core | 悬浮窗构造 / 状态 / 透明度 / 回调 / 折叠 / 隐藏信号 |
 | `test_theme.py` | core | 主题 / 热键 / 图表样式契约 |

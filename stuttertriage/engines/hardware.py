@@ -11,6 +11,7 @@ from ..models import Event, HardwareSnapshot
 from ..probes import (CacheWatcher, CpuPowerProbe, GpuClockProbe, NameTable, PdhSession,
                       cpu_count, dxgi_adapters, per_core_max_mhz)
 from ..utils import DIAG, human_size, pages_to_mb_per_s
+from ..timing import timed
 
 # ---- 主题/阈值热更新绑定（本模块持有可变副本）----
 from ..consts import bind_globals as _bind_const_globals
@@ -138,6 +139,7 @@ class HardwareEngine(threading.Thread):
             if dt > 0:
                 self._stop_evt.wait(dt)
 
+    @timed("assemble")
     def assemble(self):
         self._seq += 1
         snap = HardwareSnapshot(self._seq)

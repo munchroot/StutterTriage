@@ -255,6 +255,10 @@ class TestDataSource(unittest.TestCase):
                 def __init__(self):
                     self.frames = [F.FrameRecord(1, 0.0, 1000.0, "Game.exe", 1, 16.6, 10.0, 5.0)]
                     self.baseline = F.FrameStore().baseline
+                    # P0-5 导出冻结快照视图，直接读这三个属性，须与 FrameStore 的初始值一致
+                    self._snap_by_seq = {}
+                    self._snap_ts = []
+                    self._snap_seq = []
 
                 def snapshot_for(self, seq):
                     return None
@@ -268,6 +272,8 @@ class TestDataSource(unittest.TestCase):
                 RECORD_COLS = StutterTriageWindowBase.RECORD_COLS
                 _wallclock = staticmethod(StutterTriageWindowBase._wallclock)
                 _write_record_csv = StutterTriageWindowBase._write_record_csv
+                # P0-5 后 _write_record_csv 内部改调流式 _write_record_rows，桩须一并绑定
+                _write_record_rows = StutterTriageWindowBase._write_record_rows
 
             w = _MiniWin()
             self.assertEqual(w._write_record_csv(path), 1)

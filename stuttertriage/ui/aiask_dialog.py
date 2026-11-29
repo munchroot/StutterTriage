@@ -94,7 +94,7 @@ class AskAiDialog(QDialog):
         root.addLayout(row)
 
         self.lbl_status = QLabel("提示：复制后粘到 ChatGPT / DeepSeek / Kimi 等任意对话窗口即可；"
-                                 "能上传文件的话，把右边那份 CSV 一起传上去，结论会准得多。")
+                                 "需要逐帧数据时，可先用「导出 CSV」，再把文件一起传上去，结论会准得多。")
         self.lbl_status.setWordWrap(True)
         self.lbl_status.setStyleSheet("font-size: 11px;")
         root.addWidget(self.lbl_status)
@@ -112,7 +112,9 @@ class AskAiDialog(QDialog):
         if self.csv_path:
             self.lbl_csv.setText("逐帧 CSV 已导出：%s" % self.csv_path)
         else:
-            self.lbl_csv.setText("本次没有导出 CSV（没有采集到帧数据）")
+            # 【v1.2.0 P0-5】问 AI 不再自动导出 CSV：无路径是正常流程，
+            # 不是“没有采集到帧数据”（有数据时 _on_ask_ai 也传空路径）。
+            self.lbl_csv.setText("本次未导出 CSV（问 AI 不再自动导出，需要逐帧数据时请用「导出 CSV」）")
         self.btn_open_dir.setEnabled(bool(self.csv_path))
 
     # ------------------------------------------------------------------ 动作

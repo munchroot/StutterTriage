@@ -166,7 +166,7 @@ def main():
     print("== B. 建窗（规范一：240px 导航卡 + QStackedWidget）==")
     win = F.StutterTriageWindow()
     pump(app, 200)
-    check("窗口标题含版本号", "StutterTriage 1.1." in win.windowTitle(), win.windowTitle())
+    check("窗口标题含版本号", ("StutterTriage %s" % stuttertriage.__version__) in win.windowTitle(), win.windowTitle())
     check("左栏固定 240px", win.sidebar.width() == 240 and win.sidebar.maximumWidth() == 240,
           str(win.sidebar.width()))
     check("5 张大号导航卡", len(win.nav_tabs) == 5, str(len(win.nav_tabs)))

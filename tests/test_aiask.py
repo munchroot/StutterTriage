@@ -149,7 +149,7 @@ def test_dialog():
 # 4. 端到端（不弹窗）
 # ==============================================================================
 def test_end_to_end():
-    print("== 4. 端到端：数据 → CSV → 提示词 ==")
+    print("== 4. 端到端：数据 → 提示词（问 AI 不落盘） ==")
     try:
         from PyQt6 import QtWidgets
         from stuttertriage.ui.main_window import StutterTriageWindow
@@ -206,7 +206,9 @@ def test_end_to_end():
         check("提示词带出 CSV 路径", path in prompt)
         check("提示词含页面文件数字", "页面文件占用" in prompt)
 
-        # ---- 模拟真实点击：桌面目录指到临时目录，窗口 exec 换成不阻塞的假实现 ----
+        # ---- 模拟真实点击：窗口 exec 换成不阻塞的假实现 ----
+        # 【v1.2.0 P0-5】问 AI 不再先落盘：点击后桌面不应出现 CSV，
+        # 对话框拿到的 csv_path 为空，提示词仍由内存统计生成。
         import stuttertriage.ui.main_window as mw
         captured = {}
 
@@ -224,22 +226,18 @@ def test_end_to_end():
                 return 0
 
         old_dialog = mw.AskAiDialog
-        old_desktop = aiask.desktop_dir
         fake_desktop = os.path.join(d, "Desktop")
         os.makedirs(fake_desktop, exist_ok=True)
         mw.AskAiDialog = _FakeDialog
-        aiask.desktop_dir = lambda: fake_desktop
         try:
             win._on_ask_ai()
         finally:
             mw.AskAiDialog = old_dialog
-            aiask.desktop_dir = old_desktop
         check("点击后弹出窗口", captured.get("exec") is True)
         files = [f for f in os.listdir(fake_desktop) if f.endswith(".csv")]
-        check("CSV 落到桌面目录", len(files) == 1, files)
+        check("问 AI 不落盘：桌面无新 CSV", len(files) == 0, files)
         check("提示词已填进窗口", bool(captured.get("prompt")))
-        check("窗口拿到 CSV 路径",
-              captured.get("csv", "").endswith(files[0]) if files else False,
+        check("窗口拿到的 CSV 路径为空", captured.get("csv", "") == "",
               captured.get("csv"))
     finally:
         import shutil
