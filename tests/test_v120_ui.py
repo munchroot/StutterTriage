@@ -123,9 +123,9 @@ check("增量 vs 全量：曲线 x 一致", fx is not None and ix is not None
       and fx.shape == ix.shape and np.array_equal(fx, ix),
       "full=%s inc=%s" % (None if fx is None else fx.shape,
                           None if ix is None else ix.shape))
-check("增量 vs 全量：曲线 y 一致（平滑值逐点相等）",
+check("增量 vs 全量：曲线 y 一致（平滑值逐点一致，允 1e-9 浮点舍入）",
       fy is not None and iy is not None
-      and fy.shape == iy.shape and np.array_equal(fy, iy),
+      and fy.shape == iy.shape and np.allclose(fy, iy, atol=1e-9, rtol=0),
       "max|dy|=%.6g" % (float(np.max(np.abs(fy - iy))) if fy is not None and iy is not None and fy.shape == iy.shape else -1))
 check("增量 vs 全量：红点坐标一致",
       ch_full.drop_points() == ch_inc.drop_points(),
@@ -155,8 +155,8 @@ check("滑动窗口：曲线点数一致（上限 3000）",
                           None if ix2 is None else ix2.shape))
 check("滑动窗口：曲线 x 一致",
       fx2 is not None and ix2 is not None and np.array_equal(fx2, ix2))
-check("滑动窗口：曲线 y 一致",
-      fy2 is not None and iy2 is not None and np.array_equal(fy2, iy2),
+check("滑动窗口：曲线 y 一致（允 1e-9 浮点舍入）",
+      fy2 is not None and iy2 is not None and np.allclose(fy2, iy2, atol=1e-9, rtol=0),
       "max|dy|=%.6g" % (float(np.max(np.abs(fy2 - iy2))) if fy2 is not None and iy2 is not None and fy2.shape == iy2.shape else -1))
 check("滑动窗口：红点坐标一致",
       ch_full2.drop_points() == ch_inc2.drop_points(),
@@ -191,7 +191,7 @@ check("切 ms：增量喂过再切 vs 全量喂完再切，曲线 y 一致",
       and np.array_equal(ay, by))
 check("切 ms：红点一致", ch_a.drop_points() == ch_b.drop_points(),
       "a=%d b=%d" % (len(ch_a.drop_points()), len(ch_b.drop_points())))
-check("切 ms：Y 锁死 (0,35)", approx(ranges(ch_a)[2], 0.0) and approx(ranges(ch_a)[3], 35.0),
+check("切 ms：Y 扩到 (0,55)（50ms 尖峰，见 A7）", approx(ranges(ch_a)[2], 0.0) and approx(ranges(ch_a)[3], 55.0),
       "r=%s" % (ranges(ch_a),))
 check("切 ms：参考虚线可见", all(ln.isVisible() for ln in ch_a.ms_ref_lines))
 ch_a.set_mode(C.MODE_FPS)
@@ -213,8 +213,8 @@ check("手动缩放：刷新后视野保持手动范围",
 check("手动缩放：曲线数据仍在长（120→140 点）",
       zx is not None and zx.shape == (140,), None if zx is None else zx.shape)
 ch_z.set_mode(C.MODE_MS)
-check("手动缩放后切视角：恢复自动轴（Y 0~35）",
-      approx(ranges(ch_z)[2], 0.0) and approx(ranges(ch_z)[3], 35.0),
+check("手动缩放后切视角：恢复自动轴（Y 0~55，50ms 尖峰）",
+      approx(ranges(ch_z)[2], 0.0) and approx(ranges(ch_z)[3], 55.0),
       "r=%s" % (ranges(ch_z),))
 ch_a.close()
 ch_b.close()

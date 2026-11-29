@@ -61,6 +61,11 @@ class FpsChart(QWidget):
         # 【v1.2.0 P0-2 轴节流】上次实际下发到 ViewBox 的轴范围
         # (mode, x0, x1, y0, y1)；Y 轴只在峰值变化 >5% 时才重设。
         self._axis_applied = None
+        # 【v1.2.0 P0-2 轴节流·峰值基线】产生当前 Y 上限的那个峰值
+        # (mode, peak) 或 None；peak 为 None 表示尚未下发过峰值推导的 Y
+        # （当前 Y 是空载默认值 144/35 之类，不能拿它当 5% 比较的分母）。
+        # 与 _axis_applied 同步清零：clear()/空帧/换肤时一并置 None。
+        self._axis_peak = None
         self._avg_key = None           # (avg_fps, mode)：均值线去重用
         self._locked_idx = None
         self._fill_item = None
@@ -225,8 +230,13 @@ class FpsChart(QWidget):
         会把整齐的 0~144 重新变成 -2.88~146.88 —— 小数乱码就是这么来的。
 
         【v1.2.0 P0-2 轴节流】X 轴跟随最新帧（不跟就看不到新数据），
-        Y 轴只在候选上限相对上次下发值变化 >5% 时才重设；force=True
-        （切视角/清空/换肤）时无条件全量下发。_axis_applied 只记
+        Y 轴只在峰值变化 >5% 时才重设 —— 比较的是**峰值本身**，不是
+        下发过的 Y 上限：已下发的 Y 可能是空载默认值 144（EMPTY_FPS_RANGE），
+        不是峰值推导值，拿它当分母会把首个真实峰值误判为“变化 ≤5%”而压住
+        （峰值 130 → 149.5，与 144 只差 3.8%）。force=True
+        （切视角/清空/换肤）或视角变化时无条件全量下发并记录 (mode, peak)；
+        稀疏/无有效峰值时沿用旧的 y1 比较做兜底；Y 被节流压住的那次
+        不更新峰值记录（防多次小幅爬升逐级漂移）。_axis_applied 只记
         **实际下发过**的值，没下发的轴沿用旧记录。
         """
         if getattr(self, "_user_zoom", False):
@@ -276,10 +286,21 @@ class FpsChart(QWidget):
 
         # ---- v1.2.0：只下发变化的部分 ----
         applied = getattr(self, "_axis_applied", None)
+        prev_peak = getattr(self, "_axis_peak", None)   # (mode, peak) 或 None
         if not force and applied is not None and applied[0] == self.mode:
             _ax0, _ax1, _ay0, _ay1 = applied[1:]
             do_x = (x0 != _ax0) or (x1 != _ax1)
-            do_y = (y0 != _ay0) or (abs(y1 - _ay1) > 0.05 * max(abs(_ay1), 1.0))
+            if sparse or peak is None:
+                # 稀疏/无有效峰值：Y 是固定默认值（144/35），不是峰值推导值，
+                # 峰值无从比较，沿用旧的 y1 比较做兜底。
+                do_y = (y0 != _ay0) or (abs(y1 - _ay1) > 0.05 * max(abs(_ay1), 1.0))
+            elif prev_peak is None or prev_peak[0] != self.mode or prev_peak[1] is None:
+                # 还没有峰值推导出的 Y（当前 Y 是空载默认值之类），
+                # 任何真实峰值都必须下发，不能拿默认 Y 当分母做 5% 比较。
+                do_y = True
+            else:
+                # 节流比较峰值本身：新峰值相对产生当前 Y 的那个峰值变化 >5% 才重设。
+                do_y = abs(float(peak) - float(prev_peak[1])) > 0.05 * max(abs(float(prev_peak[1])), 1.0)
             if not do_x and not do_y:
                 # 参考虚线跟着视角走（清空数据时由 clear() 再显式藏一次）
                 self._set_ms_ref_visible(self.mode == MODE_MS)
@@ -309,6 +330,11 @@ class FpsChart(QWidget):
                                   y0 if do_y else _ay0, y1 if do_y else _ay1)
         else:
             self._axis_applied = (self.mode, x0, x1, y0, y1)
+        # 只在 Y 真正重设（或 force/换视角全量下发）时更新峰值记录；
+        # 被节流压住的那次不更新 —— 否则多次小幅爬升会逐级漂移、
+        # 永远追不上真实峰值。
+        if force or do_y:
+            self._axis_peak = (self.mode, None if peak is None else float(peak))
         # 参考虚线跟着视角走（清空数据时由 clear() 再显式藏一次）
         self._set_ms_ref_visible(self.mode == MODE_MS)
 
@@ -342,6 +368,7 @@ class FpsChart(QWidget):
         if not self._frames:
             self._series_cache = None
             self._axis_applied = None
+            self._axis_peak = None
             self.curve.setData([], [])
             self.scatter.setData([])
             self._drop_pts = []
@@ -539,6 +566,7 @@ class FpsChart(QWidget):
         self._drop_pts = []
         self._series_cache = None       # v1.2.0：清空后下次 update_series 全量重算
         self._axis_applied = None
+        self._axis_peak = None
         self._avg_key = None
         self._user_zoom = False         # 清空会话 → 手动缩放复位，回到自动轴
         self.curve.setData([], [])
@@ -669,6 +697,7 @@ class FpsChart(QWidget):
         # 旧主题的 brush，按缓存的 flags/series 原地重拼一次（只拼红点，很少），
         # 不必全量重算曲线；同时清掉轴节流记录，下次强制按新主题下发。
         self._axis_applied = None
+        self._axis_peak = None
         cache = getattr(self, "_series_cache", None)
         if cache is not None:
             pts, drop_pts = self._drop_scatter(cache["xs"], cache["series"],

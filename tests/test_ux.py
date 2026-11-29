@@ -268,6 +268,8 @@ class TestDataSource(unittest.TestCase):
                 RECORD_COLS = StutterTriageWindowBase.RECORD_COLS
                 _wallclock = staticmethod(StutterTriageWindowBase._wallclock)
                 _write_record_csv = StutterTriageWindowBase._write_record_csv
+                # P0-5 后 _write_record_csv 内部改调流式 _write_record_rows，桩须一并绑定
+                _write_record_rows = StutterTriageWindowBase._write_record_rows
 
             w = _MiniWin()
             self.assertEqual(w._write_record_csv(path), 1)

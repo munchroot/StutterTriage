@@ -318,6 +318,7 @@ class FrameStore:
         self._spike_dirty = False
         self._spike_version = 0     # 索引每次增/删/重建 +1（缓存键的一部分）
         self._snap_evicts = 0       # 硬件快照被 deque 挤出的累计次数
+        self._snap_seq_collisions = 0  # 同 seq 快照重复到达被丢弃的累计次数（见 add_snapshot）
         # ---- 多选合并排序缓存（v1.2.0 P0-3）：(分片键, 各分片指纹, 合并结果) ----
         # 分片集合/内容不变时直接复用排序结果，不再每 tick 重排。
         self._multi_cache = None
@@ -342,6 +343,14 @@ class FrameStore:
 
     # ---------------- 写入 ----------------
     def add_snapshot(self, snap):
+        # 【v1.2.0】seq 是帧→快照绑定的键：已绑定的 seq 不允许被后到的同 seq
+        # 快照静默替换。生产环境引擎 seq 单调递增，不会触发；触发即说明
+        # 有重复 seq 来源（如测试合成快照与真实引擎快照 seq 重叠），丢弃
+        # 后到者可保已绑定帧的导出值不变。跳过时 snapshots/_snap_ts/
+        # _snap_seq 三者都不加，自然保持长度一致（原有 trim 循环不动）。
+        if snap.seq in self._snap_by_seq:
+            self._snap_seq_collisions += 1
+            return
         self.snapshots.append(snap)
         self._snap_by_seq[snap.seq] = snap
         self._snap_ts.append(snap.ts)

@@ -16,6 +16,7 @@ CSV 导入导出 / ETW 清理 / 提权提醒 / PresentMon 指引 / 热键接线 
 stuttertriage.ui.main_window.StutterTriageWindow 重新实现（GamePP 风格）。
 """
 
+import bisect
 import os
 import csv
 import itertools
@@ -1297,6 +1298,14 @@ class StutterTriageWindowBase(QMainWindow):
         # inspect 的缓存复用不了：session_correlations 里的 _swap_kind 是局部闭包，
         # _corr_cache 只存聚合计数，没有逐帧 verdict 可取；这里至少保证导出内不重复算。
         swap_cache = {}
+        # 【v1.2.0】冻结快照解析视图：后台导出期间硬件线程仍在进快照，
+        # 若直接读 store 活状态，导出中途绑定的快照可能被替换/新增，
+        # 导致同一份导出前后行用的快照不一致。导出全程只读这份冻结
+        # 浅拷贝，得到某一时刻的一致快照。注意不冻结 frames（帧队列
+        # 仍流式读，那是 P0-5 已知局限，队列满且采集中导出才触发）。
+        snap_by_seq = dict(self.store._snap_by_seq)
+        snap_ts = list(self.store._snap_ts)
+        snap_seq = list(self.store._snap_seq)
         done = 0
         while done < total:
             if cancel is not None and cancel.is_set():
@@ -1312,7 +1321,7 @@ class StutterTriageWindowBase(QMainWindow):
             if not chunk:
                 break
             for fr in chunk:
-                hw = self.store.snapshot_for(fr.hw_seq)
+                hw = snap_by_seq.get(fr.hw_seq)
 
                 def g(name, default=0.0):
                     try:
@@ -1328,9 +1337,12 @@ class StutterTriageWindowBase(QMainWindow):
                         verdict = swap_cache[key]
                     else:
                         try:
-                            snaps = self.store.snapshots_between(
-                                fr.wall_ts - swapdiag.SAMPLE_WINDOW_S,
-                                fr.wall_ts + swapdiag.SAMPLE_WINDOW_S) or [hw]
+                            _lo = bisect.bisect_left(
+                                snap_ts, fr.wall_ts - swapdiag.SAMPLE_WINDOW_S)
+                            _hi = bisect.bisect_right(
+                                snap_ts, fr.wall_ts + swapdiag.SAMPLE_WINDOW_S)
+                            snaps = [snap_by_seq[s] for s in snap_seq[_lo:_hi]
+                                     if s in snap_by_seq] or [hw]
                             res = swapdiag.classify(swapdiag.sample(snaps), fr.frametime,
                                                     self.store.baseline.base_frametime)
                             verdict = res["kind"]
