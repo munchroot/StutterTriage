@@ -129,10 +129,24 @@ class CapsuleBar(QWidget):
         blinker().tick.connect(self._on_blink)
 
     def set_value(self, ratio, text="", warn_tail=False, tail_text=""):
-        self._ratio = max(0.0, min(1.0, float(ratio or 0.0)))
+        ratio = max(0.0, min(1.0, float(ratio or 0.0)))
+        warn_tail = bool(warn_tail)
+        # v1.2.0 P1-3：比上次画出的值变化 ≤0.5% 且其余字段没变 → 不重绘；
+        # 新值照常存起来，任何一次后续重绘都会画最新值（下同）。
+        shown = getattr(self, "_shown", None)
+        if (shown is not None and abs(ratio - shown[0]) <= 0.005
+                and (text or "") == shown[1] and warn_tail == shown[2]
+                and (tail_text or "") == shown[3]):
+            self._ratio = ratio
+            self._text = text or ""
+            self._warn_tail = warn_tail
+            self._tail_text = tail_text or ""
+            return
+        self._ratio = ratio
         self._text = text or ""
-        self._warn_tail = bool(warn_tail)
+        self._warn_tail = warn_tail
         self._tail_text = tail_text or ""
+        self._shown = (ratio, text or "", warn_tail, tail_text or "")
         if self._warn_tail != self._blink_reg:
             blinker().want(self._warn_tail)
             self._blink_reg = self._warn_tail
@@ -191,9 +205,18 @@ class RingGauge(QWidget):
         self.setMinimumSize(96, 96)
 
     def set_value(self, ratio, center="", sub=""):
-        self._ratio = max(0.0, min(1.0, float(ratio or 0.0)))
+        ratio = max(0.0, min(1.0, float(ratio or 0.0)))
+        shown = getattr(self, "_shown", None)
+        if (shown is not None and abs(ratio - shown[0]) <= 0.005
+                and center == shown[1] and sub == shown[2]):
+            self._ratio = ratio
+            self._center = center
+            self._sub = sub
+            return
+        self._ratio = ratio
         self._center = center
         self._sub = sub
+        self._shown = (ratio, center, sub)
         self.update()
 
     def sub_text(self):
@@ -248,10 +271,20 @@ class MiniEnergyBar(QWidget):
         self.setMinimumWidth(80)
 
     def set_value(self, value, vmax=None, warn=False):
-        self._value = max(0.0, float(value or 0.0))
-        if vmax:
-            self.vmax = float(vmax)
-        self._warn = bool(warn)
+        value = max(0.0, float(value or 0.0))
+        new_vmax = float(vmax) if vmax else self.vmax
+        warn = bool(warn)
+        shown = getattr(self, "_shown", None)
+        if (shown is not None and abs(value - shown[0]) <= 0.01 * max(new_vmax, 1.0)
+                and new_vmax == shown[1] and warn == shown[2]):
+            self._value = value
+            self.vmax = new_vmax
+            self._warn = warn
+            return
+        self._value = value
+        self.vmax = new_vmax
+        self._warn = warn
+        self._shown = (value, new_vmax, warn)
         self.update()
 
     def _color(self):
@@ -296,8 +329,18 @@ class NetRateBars(QWidget):
         self.setMinimumWidth(120)
 
     def set_rates(self, up_kbs, down_kbs):
-        self._up = max(0.0, float(up_kbs or 0.0))
-        self._down = max(0.0, float(down_kbs or 0.0))
+        up = max(0.0, float(up_kbs or 0.0))
+        down = max(0.0, float(down_kbs or 0.0))
+        shown = getattr(self, "_shown", None)
+        if (shown is not None
+                and abs(up - shown[0]) <= 0.01 * max(self.up_max, 1.0)
+                and abs(down - shown[1]) <= 0.01 * max(self.down_max, 1.0)):
+            self._up = up
+            self._down = down
+            return
+        self._up = up
+        self._down = down
+        self._shown = (up, down)
         self.update()
 
     def paintEvent(self, _ev):
@@ -338,6 +381,9 @@ class StatusDot(QWidget):
 
     def set_active(self, active):
         active = bool(active)
+        # v1.2.0 P1-3：状态没变不重绘（闪烁节拍只在活跃时由 _on_blink 驱动）
+        if active == self._active:
+            return
         if active != self._reg:
             blinker().want(active)
             self._reg = active
@@ -382,7 +428,11 @@ class GradeBadge(QWidget):
         self.setToolTip(self._label)
 
     def set_grade(self, letter, label=""):
-        self._letter = letter or "-"
+        letter = letter or "-"
+        # v1.2.0 P1-3：等级和说明都没变不重绘（主窗口每 tick 都调这里）
+        if letter == self._letter and label == self._label:
+            return
+        self._letter = letter
         self._label = label
         self.setToolTip(label)
         self.update()
@@ -422,9 +472,18 @@ class BottleneckBar(QWidget):
         self.setMaximumHeight(12)
 
     def set_state(self, gpu_pct, cpu_pct, side="balanced"):
-        self.gpu = max(0.0, min(100.0, float(gpu_pct or 0.0)))
-        self.cpu = max(0.0, min(100.0, float(cpu_pct or 0.0)))
+        gpu = max(0.0, min(100.0, float(gpu_pct or 0.0)))
+        cpu = max(0.0, min(100.0, float(cpu_pct or 0.0)))
+        self.gpu = gpu
+        self.cpu = cpu
         self.side = side
+        # v1.2.0 P1-3：两边变化都 ≤0.5 个百分点且方向没变 → 不调 update()；
+        # 新值照常存起来，任何一次后续重绘都会画最新值。
+        shown = getattr(self, "_shown", None)
+        if (shown is not None and abs(gpu - shown[0]) <= 0.5
+                and abs(cpu - shown[1]) <= 0.5 and side == shown[2]):
+            return
+        self._shown = (gpu, cpu, side)
         self.update()
 
     def paintEvent(self, _ev):
@@ -478,6 +537,15 @@ class CpuFreqBars(QWidget):
                 self.max_mhz = max(self.max_mhz, float(max_mhz))
             except Exception:
                 pass
+        # v1.2.0 P1-3：各核频率变化 <1MHz 且占用变化 <0.5% → 不重绘
+        shown = getattr(self, "_shown", None)
+        if (shown is not None and len(self.freqs) == len(shown[0])
+                and len(self.usages) == len(shown[1])
+                and all(abs(a - b) < 1.0 for a, b in zip(self.freqs, shown[0]))
+                and all(abs(a - b) < 0.5 for a, b in zip(self.usages, shown[1]))
+                and self.max_mhz == shown[2]):
+            return
+        self._shown = (list(self.freqs), list(self.usages), self.max_mhz)
         self.update()
 
     def _scale(self):
@@ -558,18 +626,29 @@ class VramSplitBar(QWidget):
 
     def set_split(self, dedicated_mb, total_mb, nonlocal_mb=0.0, level="ok"):
         try:
-            self.ded = max(0.0, float(dedicated_mb or 0.0))
+            ded = max(0.0, float(dedicated_mb or 0.0))
         except Exception:
-            self.ded = 0.0
+            ded = 0.0
         try:
-            self.tot = max(0.0, float(total_mb or 0.0))
+            tot = max(0.0, float(total_mb or 0.0))
         except Exception:
-            self.tot = 0.0
+            tot = 0.0
         try:
-            self.non = max(0.0, float(nonlocal_mb or 0.0))
+            non = max(0.0, float(nonlocal_mb or 0.0))
         except Exception:
-            self.non = 0.0
-        self.level = level or "ok"
+            non = 0.0
+        level = level or "ok"
+        # v1.2.0 P1-3：三项都变化 ≤0.5MB 且级别没变 → 不重绘
+        shown = getattr(self, "_shown", None)
+        self.ded = ded
+        self.tot = tot
+        self.non = non
+        self.level = level
+        if (shown is not None and abs(ded - shown[0]) <= 0.5
+                and abs(tot - shown[1]) <= 0.5 and abs(non - shown[2]) <= 0.5
+                and level == shown[3]):
+            return
+        self._shown = (ded, tot, non, level)
         self.update()
 
     def pct(self):
@@ -687,26 +766,38 @@ class FpsCard(QtWidgets.QFrame):
         self.restyle()
 
     def set_value(self, value_text, sub_text="", tail_text="", role=None):
-        if role:
-            self._role = role
-        self._value = value_text
+        new_role = role if role else self._role
         parts = [p for p in (sub_text, tail_text) if p]
-        self._sub = " · ".join(parts)
+        new_sub = " · ".join(parts)
+        # v1.2.0 P1-3：大数字、副文本、角色全没变 → 一个字都不写
+        shown = getattr(self, "_shown", None)
+        if shown is not None and shown == (value_text, new_sub, new_role):
+            return
+        self._role = new_role
+        self._value = value_text
+        self._sub = new_sub
         self.lbl_value.setText(value_text)
         self.lbl_sub.setText(self._sub)
         self.lbl_sub.setVisible(bool(self._sub))
+        self._shown = (value_text, new_sub, new_role)
         self.restyle()
 
     def restyle(self, theme=None):
         th = theme or T.CURRENT_THEME
         col = getattr(th, self.ROLE_COLOR.get(self._role, "accent"), th.accent)
-        self.setStyleSheet(
+        # v1.2.0 P1-3：样式表内容没变不重设；主题切换时颜色变了自然重刷。
+        css = (
             "QFrame#Card { background-color: %s; border: 1px solid %s; border-radius: 8px; }"
-            % (th.panel, th.border))
+            % (th.panel, th.border),
+            "font-size: 13px; font-weight: 600; color: %s;" % th.dim,
+            "font-size: 28px; font-weight: bold; color: %s;" % col,
+            "font-size: 10px; font-weight: 500; color: %s;" % th.dim,
+        )
+        if css == getattr(self, "_card_css", None):
+            return
+        self._card_css = css
+        self.setStyleSheet(css[0])
         # 标题：13px 石板灰 + 600 字重（规范 §4）
-        self.lbl_title.setStyleSheet(
-            "font-size: 13px; font-weight: 600; color: %s;" % th.dim)
-        self.lbl_value.setStyleSheet(
-            "font-size: 28px; font-weight: bold; color: %s;" % col)
-        self.lbl_sub.setStyleSheet(
-            "font-size: 10px; font-weight: 500; color: %s;" % th.dim)
+        self.lbl_title.setStyleSheet(css[1])
+        self.lbl_value.setStyleSheet(css[2])
+        self.lbl_sub.setStyleSheet(css[3])

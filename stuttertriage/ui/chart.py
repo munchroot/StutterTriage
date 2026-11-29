@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import QVBoxLayout, QWidget
 from .. import theme as T
 from ..theme import CHART_STYLE_CAPFRAMEX, CHART_STYLE_HUD
 from ..stats import smooth_series, window_stats, drop_flags
+from ..timing import timed
 from ..utils import pg_symbol
 
 MODE_FPS = "fps"
@@ -52,6 +53,15 @@ class FpsChart(QWidget):
         self._frames = []
         self._drop_pts = []            # [(idx, y), ...]
         self._avg_fps = 0.0
+        # 【v1.2.0 P0-2 增量缓存】上次画过的序列（numpy 数组，≤ MAX_RENDER_POINTS）：
+        # xs / fts / series（FPS 或 ms 的原始值）/ y（平滑后）/ flags（顿挫标记）/
+        # pts（红点 dict，供 scatter.setData）/ drop_pts（红点坐标）/ mode。
+        # update_series 命中“追加/滑动”时只算新增点，历史部分直接复用。
+        self._series_cache = None
+        # 【v1.2.0 P0-2 轴节流】上次实际下发到 ViewBox 的轴范围
+        # (mode, x0, x1, y0, y1)；Y 轴只在峰值变化 >5% 时才重设。
+        self._axis_applied = None
+        self._avg_key = None           # (avg_fps, mode)：均值线去重用
         self._locked_idx = None
         self._fill_item = None
         self._gradient_item = None
@@ -141,7 +151,8 @@ class FpsChart(QWidget):
         self.plot_widget.setLabel("left", "帧耗时 (ms)" if self.mode == MODE_MS else "实时帧数 (FPS)",
                                   color=T.CURRENT_THEME.dim)
         self._user_zoom = False     # 换视角回到自动轴，手动缩放作废
-        self._apply_axis_limits()   # 换视角立刻换轴（含参考虚线显隐、ms 锁 0~35）
+        self._series_cache = None   # v1.2.0：视角切换 → 原始序列从 FPS 变 ms，必须全量重算
+        self._apply_axis_limits(force=True)   # 换视角立刻换轴（含参考虚线显隐、ms 锁 0~35）
         if self._frames:
             self.update_series(self._frames)
 
@@ -194,7 +205,7 @@ class FpsChart(QWidget):
             except Exception:
                 pass
 
-    def _apply_axis_limits(self, max_ft=None, max_fps=None):
+    def _apply_axis_limits(self, max_ft=None, max_fps=None, force=False):
         """
         统一决定 X / Y 轴范围（改进建议书 四）。set_mode / clear / update_series /
         apply_theme 四个入口都走这里，保证切视角、清空、换主题后范围立刻正确。
@@ -212,6 +223,11 @@ class FpsChart(QWidget):
 
         【为什么全程 padding=0.0】pyqtgraph 的 setRange 默认带 2% padding，
         会把整齐的 0~144 重新变成 -2.88~146.88 —— 小数乱码就是这么来的。
+
+        【v1.2.0 P0-2 轴节流】X 轴跟随最新帧（不跟就看不到新数据），
+        Y 轴只在候选上限相对上次下发值变化 >5% 时才重设；force=True
+        （切视角/清空/换肤）时无条件全量下发。_axis_applied 只记
+        **实际下发过**的值，没下发的轴沿用旧记录。
         """
         if getattr(self, "_user_zoom", False):
             return
@@ -258,11 +274,41 @@ class FpsChart(QWidget):
             else:
                 y0, y1 = EMPTY_FPS_RANGE
 
+        # ---- v1.2.0：只下发变化的部分 ----
+        applied = getattr(self, "_axis_applied", None)
+        if not force and applied is not None and applied[0] == self.mode:
+            _ax0, _ax1, _ay0, _ay1 = applied[1:]
+            do_x = (x0 != _ax0) or (x1 != _ax1)
+            do_y = (y0 != _ay0) or (abs(y1 - _ay1) > 0.05 * max(abs(_ay1), 1.0))
+            if not do_x and not do_y:
+                # 参考虚线跟着视角走（清空数据时由 clear() 再显式藏一次）
+                self._set_ms_ref_visible(self.mode == MODE_MS)
+                return
+        else:
+            do_x = do_y = True
         try:
-            vb.setXRange(x0, x1, padding=0.0)
-            vb.setYRange(y0, y1, padding=0.0)
+            # 【v1.2.0 双触发消除，选的是 blockSignals 方案】
+            # setXRange/setYRange 会发 sigRangeChanged → _update_gradient，
+            # 而 update_series 末尾本来就显式调一次 _update_gradient，
+            # 每 tick 渐变就被算两遍。这里下发轴范围时临时 blockSignals，
+            # 渐变只由调用方末尾显式调一次（update_series / apply_theme /
+            # clear 末尾都有）；用户手动缩放不在这里 block，不受影响。
+            vb.blockSignals(True)
+            try:
+                if do_x:
+                    vb.setXRange(x0, x1, padding=0.0)
+                if do_y:
+                    vb.setYRange(y0, y1, padding=0.0)
+            finally:
+                vb.blockSignals(False)
         except Exception:
             pass
+        if applied is not None and applied[0] == self.mode and not force:
+            self._axis_applied = (self.mode,
+                                  x0 if do_x else _ax0, x1 if do_x else _ax1,
+                                  y0 if do_y else _ay0, y1 if do_y else _ay1)
+        else:
+            self._axis_applied = (self.mode, x0, x1, y0, y1)
         # 参考虚线跟着视角走（清空数据时由 clear() 再显式藏一次）
         self._set_ms_ref_visible(self.mode == MODE_MS)
 
@@ -275,6 +321,7 @@ class FpsChart(QWidget):
         """
         self._user_zoom = True
 
+    @timed("update_series")
     def update_series(self, frames, avg_fps=None, peak_fps=None):
         """
         喂入帧序列（时间升序）：画主曲线 + 均值线 + 漏帧红点。
@@ -282,28 +329,30 @@ class FpsChart(QWidget):
         peak_fps : 可选的 Y 轴上限依据（主窗口传入 stats 的**稳健最高帧**）。
                    传了就用它，保证「最高帧卡」与「Y 轴上界」口径完全一致；
                    不传则退回本控件自己的稳健峰值（_series_peak）。
+
+        【v1.2.0 P0-2】增量路径：新序列是旧序列的“追加/滑动”（同一帧流
+        持续增长、窗口最多滑出头部）时，只对新增帧算平滑与顿挫判定，
+        历史曲线/红点全部复用缓存；数据完全没变时连 setData 都跳过。
+        对不上的情况（目标切换、视角切换、清空重采）自动走全量重算，
+        结果与旧实现逐点一致。视角切换/手动缩放时必须全量重算一次：
+        视角切换由 set_mode() 清缓存强制全量；手动缩放（_user_zoom）
+        只冻结轴范围，曲线数据本身仍按增量更新。
         """
         self._frames = list(frames)
         if not self._frames:
+            self._series_cache = None
+            self._axis_applied = None
             self.curve.setData([], [])
             self.scatter.setData([])
             self._drop_pts = []
-            self._apply_axis_limits()   # 空序列也要把轴收回固定范围（防止沿用旧视野）
+            self._apply_axis_limits(force=True)   # 空序列也要把轴收回固定范围（防止沿用旧视野）
             return
         disp = self._frames[-MAX_RENDER_POINTS:]
-        xs = np.array([f.idx for f in disp], dtype=np.float64)
-        fts = np.array([max(0.1, float(f.frametime)) for f in disp], dtype=np.float64)
-        fps = 1000.0 / fts
-        if self.mode == MODE_FPS:
-            series = fps
-            x, y = smooth_series(xs, fps, 3)
-            self.curve.setData(x, y)
-            self.plot_widget.setLabel("left", "实时帧数 (FPS)", color=T.CURRENT_THEME.dim)
-        else:
-            series = fts
-            x, y = smooth_series(xs, fts, 3)
-            self.curve.setData(x, y)
-            self.plot_widget.setLabel("left", "帧耗时 (ms)", color=T.CURRENT_THEME.dim)
+        if not self._update_series_incremental(disp):
+            self._update_series_full(disp)
+        cache = self._series_cache
+        series = cache["series"]
+        y = cache["y"]
         # 轴范围跟着「刚画出来的这条曲线」走：
         #   · FPS 视角 → 稳健峰值（丢掉 2% 极值，避免单帧 477fps 顶飞整条曲线）
         #   · ms  视角 → 真最大值（卡顿尖峰正是要看的东西，且上限已封顶 60ms）
@@ -313,28 +362,16 @@ class FpsChart(QWidget):
             peak = float(max(np.max(y) if y.size else 0.0,
                              np.max(series) if series.size else 0.0))
         else:
+            # 【注意】np.partition 会原地重排 —— 缓存数组必须先拷一份，
+            # 否则下一次增量追加会对上被打乱顺序的缓存。
             n = int(series.size)
             k = max(1, min(max(3, int(np.ceil(0.02 * n))), n)) if n else 1
-            peak = float(max(np.partition(y, n - k)[n - k] if y.size else 0.0,
-                             np.partition(series, n - k)[n - k] if n else 0.0))
+            peak = float(max(np.partition(np.array(y, copy=True), n - k)[n - k] if y.size else 0.0,
+                             np.partition(np.array(series, copy=True), n - k)[n - k] if n else 0.0))
         if self.mode == MODE_FPS:
             self._apply_axis_limits(max_fps=peak)
         else:
             self._apply_axis_limits(max_ft=peak)
-
-        # 漏帧红点：只在波谷处打点
-        flags = drop_flags(disp, fts)
-        pts = []
-        self._drop_pts = []
-        for i in range(len(disp)):
-            if not flags[i]:
-                continue
-            px, py = float(xs[i]), float(fps[i] if self.mode == MODE_FPS else fts[i])
-            pts.append({"pos": (px, py), "brush": pg.mkBrush(T.CURRENT_THEME.bad),
-                        "pen": pg.mkPen("#ffffff", width=1.0),
-                        "symbol": pg_symbol("o"), "size": 11})
-            self._drop_pts.append((px, py))
-        self.scatter.setData(pts)
 
         if avg_fps is None:
             avg_fps = window_stats(self._frames)["avg_fps"]
@@ -342,7 +379,146 @@ class FpsChart(QWidget):
         self._update_gradient()
         self._refresh_locked()
 
+    def _drop_scatter(self, xs, series, flags):
+        """顿挫红点：按 flags 拼 scatter dict 与 (idx, y) 坐标（换肤时重拼用它）。"""
+        pts = []
+        drop_pts = []
+        for i in range(int(xs.size)):
+            if not flags[i]:
+                continue
+            px, py = float(xs[i]), float(series[i])
+            pts.append({"pos": (px, py), "brush": pg.mkBrush(T.CURRENT_THEME.bad),
+                        "pen": pg.mkPen("#ffffff", width=1.0),
+                        "symbol": pg_symbol("o"), "size": 11})
+            drop_pts.append((px, py))
+        return pts, drop_pts
+
+    def _update_series_full(self, disp):
+        """全量重算：从头算平滑 + 顿挫判定 + 上传（首帧/目标切换/视角切换走这里）。"""
+        xs = np.array([f.idx for f in disp], dtype=np.float64)
+        fts = np.array([max(0.1, float(f.frametime)) for f in disp], dtype=np.float64)
+        if self.mode == MODE_FPS:
+            series = 1000.0 / fts
+            _x, y = smooth_series(xs, series, 3)
+            self.curve.setData(_x, y)
+            self.plot_widget.setLabel("left", "实时帧数 (FPS)", color=T.CURRENT_THEME.dim)
+        else:
+            series = fts
+            _x, y = smooth_series(xs, series, 3)
+            self.curve.setData(_x, y)
+            self.plot_widget.setLabel("left", "帧耗时 (ms)", color=T.CURRENT_THEME.dim)
+        y = np.asarray(y, dtype=np.float64)
+        flags = np.asarray(drop_flags(disp, fts), dtype=bool)
+        pts, drop_pts = self._drop_scatter(xs, series, flags)
+        self.scatter.setData(pts)
+        self._drop_pts = drop_pts
+        self._series_cache = {"xs": xs, "fts": fts, "series": series, "y": y,
+                              "flags": flags, "pts": pts, "drop_pts": drop_pts,
+                              "mode": self.mode, "n": len(disp)}
+
+    def _update_series_incremental(self, disp):
+        """
+        增量追加：新序列是旧序列的追加/滑动时只算新增部分，返回 True；
+        对不上（目标切换、视角切换、缓存为空）时返回 False，调用方走全量。
+
+        正确性要点（与全量逐点一致）：
+          · 平滑 window=3：已画点的平滑值只依赖前后各 1 帧 —— 只有旧末帧
+            （新邻居进来后由 refill 值变回 3 点均值）与新增点需要重算；
+            新增段首帧按 refill 取原值、末帧按 refill 取原值，其余取 3 点均值；
+          · 顿挫判定看最近 120 帧局部中位数：已画点的判定窗口只向后看，
+            追加新帧不影响旧判定；只有窗口滑出头部时，前 119 帧的判定窗口
+            在新序列起点被截断，需要对这 ≤119 帧重算；新增帧的判定在
+            “尾部 119 帧 + 新增帧”的切片上算，窗口与全量完全相同；
+          · 红点只增不减：滑出窗口的旧红点按 idx 丢弃，新增红点追加。
+        """
+        cache = getattr(self, "_series_cache", None)
+        if cache is None or cache.get("mode") != self.mode:
+            return False
+        old_xs = cache["xs"]
+        old_n = int(cache["n"])
+        new_n = len(disp)
+        if old_n <= 0 or new_n <= 0:
+            return False
+        new_xs = np.array([f.idx for f in disp], dtype=np.float64)
+        # 旧序列尾帧在新序列中的位置（idx 严格递增，用 searchsorted 定位）
+        pos = int(np.searchsorted(new_xs, old_xs[-1]))
+        if pos >= new_n or new_xs[pos] != old_xs[-1]:
+            return False                       # 旧尾帧不在新序列里 → 全量
+        retained = pos + 1                     # 新序列前 retained 帧沿用旧缓存
+        dropped = old_n - retained             # 滑出窗口的旧帧数（纯追加时为 0）
+        if dropped < 0:
+            return False
+        if not np.array_equal(new_xs[:retained], old_xs[dropped:]):
+            return False                       # 重叠区对不上（目标切换等）→ 全量
+        if retained == new_n and dropped == 0:
+            return True                        # 数据完全没变：跳过一切重算与上传
+
+        # ---- 新帧的 fts / series（只从新增帧现算）----
+        new_fts = np.array([max(0.1, float(f.frametime)) for f in disp[retained:]],
+                           dtype=np.float64)
+        fts = np.concatenate([cache["fts"][dropped:], new_fts])
+        new_series = 1000.0 / new_fts if self.mode == MODE_FPS else new_fts
+        series = np.concatenate([cache["series"][dropped:], new_series])
+
+        # ---- 平滑：只重算旧末帧 + 新增点（其余点 3 点窗口内的值全没变）----
+        y = np.empty(new_n, dtype=np.float64)
+        y[:retained] = cache["y"][dropped:]
+        y[0] = series[0]                       # 新序列首帧：smooth 的端点 refill
+        for i in range(max(1, retained - 1), new_n):
+            if i == new_n - 1:
+                y[i] = series[i]               # 新序列末帧：端点 refill
+            else:
+                y[i] = (series[i - 1] + series[i] + series[i + 1]) / 3.0
+
+        # ---- 顿挫判定：旧点复用（滑动截断的前 119 帧重算）+ 新增点切片算 ----
+        flags = np.empty(new_n, dtype=bool)
+        if dropped > 0:
+            head = min(119, retained)
+            if head > 0:
+                flags[:head] = drop_flags(disp[:head], fts[:head])
+            flags[head:retained] = cache["flags"][dropped + head:dropped + retained]
+        else:
+            flags[:retained] = cache["flags"][:retained]
+        appended = new_n - retained
+        if appended > 0:
+            s0 = max(0, retained - 119)
+            sl_flags = np.asarray(
+                drop_flags(disp[s0:], fts[s0:]), dtype=bool)
+            flags[retained:] = sl_flags[retained - s0:]
+
+        # ---- 上传：曲线全量数组仍要给 pyqtgraph（它没有追加接口），
+        # 但数组本身是缓存拼接、不是重算；红点只丢弃滑出的、追加新增的 ----
+        self.curve.setData(new_xs, y)
+        first_idx = float(new_xs[0])
+        kept = 0
+        for (px, _py) in cache["drop_pts"]:
+            if px < first_idx:
+                kept += 1
+            else:
+                break
+        pts = list(cache["pts"][kept:])
+        drop_pts = list(cache["drop_pts"][kept:])
+        for j in range(retained, new_n):
+            if not flags[j]:
+                continue
+            px, py = float(new_xs[j]), float(series[j])
+            pts.append({"pos": (px, py), "brush": pg.mkBrush(T.CURRENT_THEME.bad),
+                        "pen": pg.mkPen("#ffffff", width=1.0),
+                        "symbol": pg_symbol("o"), "size": 11})
+            drop_pts.append((px, py))
+        self.scatter.setData(pts)
+        self._drop_pts = drop_pts
+        self._series_cache = {"xs": new_xs, "fts": fts, "series": series, "y": y,
+                              "flags": flags, "pts": pts, "drop_pts": drop_pts,
+                              "mode": self.mode, "n": new_n}
+        return True
+
     def set_avg(self, avg_fps):
+        # v1.2.0：均值没变就不重写线与 label（update_series 每 100ms 调一次）
+        key = (float(avg_fps or 0.0), self.mode)
+        if key == getattr(self, "_avg_key", None):
+            return
+        self._avg_key = key
         self._avg_fps = float(avg_fps or 0.0)
         if self._avg_fps > 0:
             val = self._avg_fps if self.mode == MODE_FPS else (1000.0 / self._avg_fps)
@@ -361,13 +537,17 @@ class FpsChart(QWidget):
     def clear(self):
         self._frames = []
         self._drop_pts = []
+        self._series_cache = None       # v1.2.0：清空后下次 update_series 全量重算
+        self._axis_applied = None
+        self._avg_key = None
         self._user_zoom = False         # 清空会话 → 手动缩放复位，回到自动轴
         self.curve.setData([], [])
         self.scatter.setData([])
         self.avg_line.setVisible(False)
         self.set_locked(None)
-        self._apply_axis_limits()       # 回到固定范围，别让空图残留上一次的小数视野
+        self._apply_axis_limits(force=True)       # 回到固定范围，别让空图残留上一次的小数视野
         self._set_ms_ref_visible(False)  # 清空后参考虚线也收起来（空图上不留两条灰线）
+        self._update_gradient()         # v1.2.0：轴下发时已 blockSignals，渐变这里显式刷一次
 
     def drop_points(self):
         return list(self._drop_pts)
@@ -485,7 +665,19 @@ class FpsChart(QWidget):
                 ln.label.setColor(th.dim)
             except Exception:
                 pass
-        self._apply_axis_limits()       # 换主题后轴范围立即回到正确档位
+        # v1.2.0：换肤后红点颜色要跟新主题走 —— 缓存的 pts dict 里还带着
+        # 旧主题的 brush，按缓存的 flags/series 原地重拼一次（只拼红点，很少），
+        # 不必全量重算曲线；同时清掉轴节流记录，下次强制按新主题下发。
+        self._axis_applied = None
+        cache = getattr(self, "_series_cache", None)
+        if cache is not None:
+            pts, drop_pts = self._drop_scatter(cache["xs"], cache["series"],
+                                               cache["flags"])
+            self.scatter.setData(pts)
+            self._drop_pts = drop_pts
+            cache["pts"] = pts
+            cache["drop_pts"] = drop_pts
+        self._apply_axis_limits(force=True)       # 换主题后轴范围立即回到正确档位
         self._update_gradient()
 
     def apply_chart_style(self, style):

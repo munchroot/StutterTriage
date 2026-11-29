@@ -4,11 +4,13 @@
 
 import bisect
 from collections import deque
+import itertools
 import numpy as np
 from .consts import GC_LOW_UTIL, GC_SPIKE_ABS_MS, GC_SPIKE_RATIO, IO_STREAM_DANGER_MB, IO_STREAM_WARN_MB, NET_STALL_RATIO, NET_STALL_RX_KB, NON_GAME_PROCESSES, PROC_EVENT_WHITELIST
 from .models import DiffRow, FrameRecord
 from . import swapdiag
 from .stats import gpu_3d_load_pct
+from .timing import timed
 from .utils import fmt_delta, human_size
 
 # ---- 主题/阈值热更新绑定（本模块持有可变副本）----
@@ -301,8 +303,24 @@ class FrameStore:
         # ---- 最近 1200 帧的 app 滚动计数（dominant_app 用，避免每 tick 扫 1200 帧）----
         self._app_win = deque()
         self._app_cnt = {}
-        # ---- 会话级归因统计缓存：(帧数, 末帧对象, 基线, 结果)----
+        # ---- 会话级归因统计缓存：(尖峰版本号, 基线, 快照驱逐计数, 结果)----
+        # v1.2.0 P0-1：缓存键不再是「帧数+末帧」（实时采集下每 tick 都变、
+        # 永不命中），改为尖峰版本号 + 基线 —— 普通帧只追加，不重算。
         self._corr_cache = None
+        # ---- 增量尖峰索引（v1.2.0 P0-1）：时间升序的尖峰帧 deque ----
+        # session_correlations 只遍历它，不再全量扫 10 万帧。判定口径与
+        # session_correlations 完全一致：frametime >= base_ft * 1.8。
+        # _spike_base_ft 是建索引时用的基线「下界」：基线上升时旧索引是
+        # 超集（调用时再按当前阈值过滤，仍精确）；基线下降时旧索引可能
+        # 漏掉阈值附近的帧，置 _spike_dirty，下次计算时全量重建。
+        self._spike_index = deque()
+        self._spike_base_ft = 0.0
+        self._spike_dirty = False
+        self._spike_version = 0     # 索引每次增/删/重建 +1（缓存键的一部分）
+        self._snap_evicts = 0       # 硬件快照被 deque 挤出的累计次数
+        # ---- 多选合并排序缓存（v1.2.0 P0-3）：(分片键, 各分片指纹, 合并结果) ----
+        # 分片集合/内容不变时直接复用排序结果，不再每 tick 重排。
+        self._multi_cache = None
         # ---- v1.1.0 会话级交换证据缓存：(key, 结果)----
         self._swap_cache = None
         # ---- 帧时间 numpy 镜像（环形）：count_spikes 用，避免 Python 级遍历 20000 帧 ----
@@ -333,6 +351,8 @@ class FrameStore:
             old_seq = self._snap_seq.pop(0)
             old_ts = self._snap_ts.pop(0)
             self._snap_by_seq.pop(old_seq, None)
+            # v1.2.0 P0-1：快照驱逐可能改变老尖峰的窗口证据，计入归因缓存键
+            self._snap_evicts += 1
         self.cache_timeline.append((snap.ts, snap.cache_new_files, snap.cache_new_mb))
         # 着色器时间轴（与 cache_timeline 同寿命，供 bisect 二分定位）
         if self._ct_ts and snap.ts < self._ct_ts[-1]:
@@ -414,6 +434,24 @@ class FrameStore:
             self._ft_np[self._ft_head] = rec.frametime
             self._ft_head = (self._ft_head + 1) % self._ft_np.size
         self._idx_n = len(frames)
+        # ---- 增量尖峰索引（v1.2.0 P0-1）：新帧是尖峰则追加 ----
+        # 帧被挤出窗口时同步移出索引头（索引时间升序，被挤出的最旧帧
+        # 若是尖峰一定在索引头）。普通帧只追加，不触发任何重算。
+        if dropped is not None and self._spike_index \
+                and self._spike_index[0] is dropped:
+            self._spike_index.popleft()
+            self._spike_version += 1
+        base_ft = self.baseline.base_frametime
+        if base_ft > 0:
+            if self._spike_base_ft <= 0:
+                self._spike_base_ft = base_ft
+            elif base_ft < self._spike_base_ft:
+                # 基线下降 → 阈值降低，旧索引可能漏掉阈值附近的帧，
+                # 标记脏，下次 session_correlations 全量重建（仍精确）。
+                self._spike_dirty = True
+            if rec.frametime >= base_ft * 1.8:
+                self._spike_index.append(rec)
+                self._spike_version += 1
         # 滚动 app 计数窗口（1200 帧）
         win = self._app_win
         cnt = self._app_cnt
@@ -457,6 +495,18 @@ class FrameStore:
         self._by_app = {}
         self._app_win = deque()
         self._app_cnt = {}
+        # 增量尖峰索引同步重建（v1.2.0 P0-1）：直接操作 store.frames
+        # （离线导入）后，add_frame 没走过，索引必须随派生索引一起重建。
+        # 多选合并缓存与归因缓存也一起失效（分片/帧集合已换过一批对象，
+        # 指纹可能撞上旧值，不能赌）。
+        self._multi_cache = None
+        self._corr_cache = None
+        self._spike_index = deque()
+        self._spike_dirty = False
+        self._spike_version += 1
+        base_ft = self.baseline.base_frametime
+        self._spike_base_ft = base_ft if base_ft > 0 else 0.0
+        spike_thr = base_ft * 1.8 if base_ft > 0 else 0.0
         # 帧时间 numpy 镜像同步重建
         cap = self._ft_np.size
         self._ft_head = 0
@@ -469,6 +519,8 @@ class FrameStore:
         for f in self.frames:
             self._f_ts.append(f.wall_ts)
             self._f_refs.append(f)
+            if spike_thr > 0 and f.frametime >= spike_thr:
+                self._spike_index.append(f)
             key = self._app_key(f)
             shard = self._by_app.get(key)
             if shard is None:
@@ -564,6 +616,32 @@ class FrameStore:
         return st
 
     # ---------------- 读取 ----------------
+    def _merged_multi(self, keys):
+        """
+        多选分片合并 + 按 wall_ts 排序（内部用，返回缓存的合并列表本身）。
+
+        【v1.2.0 P0-3】排序结果只在分片集合变化时重算：缓存键 = 分片键
+        + 各分片 (长度, 末帧对象) 指纹。调用方不得修改返回的列表，
+        visible_frames 会再包一层 list() 复制。
+        """
+        fp = []
+        for k in keys:
+            shard = self._by_app.get(k)
+            fp.append((len(shard) if shard else 0,
+                       shard[-1] if shard else None))
+        fp = tuple(fp)
+        cache = self._multi_cache
+        if cache is not None and cache[0] == tuple(keys) and cache[1] == fp:
+            return cache[2]
+        out = []
+        for k in keys:
+            shard = self._by_app.get(k)
+            if shard:
+                out.extend(shard)
+        out.sort(key=lambda f: f.wall_ts)
+        self._multi_cache = (tuple(keys), fp, out)
+        return out
+
     def visible_frames(self, target=None):
         """
         按目标进程过滤后的帧（target=None 表示全部）。
@@ -573,6 +651,13 @@ class FrameStore:
 
         【v1.1.2 多选】target 允许是 list/tuple：把多个进程的帧按 wall_ts 合并，
         用于「同时看游戏 + 启动器/加速器」，或 `<unknown>` + 真实进程名并存的情况。
+
+        【v1.2.0 P0-3】返回的仍是新 list（调用方有 `frames[-2500:]` 切片、
+        `== []` 比较、`list(frames)` 等 list 语义，返回内部引用会破坏它们，
+        报告 P0-3 自己也点名了「调用方意外修改内部状态」的风险）；
+        省掉的是重复排序（多选合并结果缓存）与 deque 全量迭代——全部帧
+        改走 `_f_refs` 并行索引的 C 级切片复制。只想要尾部的调用方请用
+        tail_frames()，不要先取全量再切片。
         """
         self._ensure_index()
         if isinstance(target, (list, tuple, set)):
@@ -586,19 +671,75 @@ class FrameStore:
             if len(keys) == 1:
                 shard = self._by_app.get(keys[0])
                 return list(shard) if shard else []
-            out = []
-            for k in keys:
-                shard = self._by_app.get(k)
-                if shard:
-                    out.extend(shard)
-            out.sort(key=lambda f: f.wall_ts)
-            return out
+            return list(self._merged_multi(keys))
         if not target or target in ("all", "自动锁定主游戏"):
-            return list(self.frames)
+            # 与 list(self.frames) 内容/顺序完全一致，改走并行索引切片复制
+            return list(self._f_refs[self._f_start:])
         shard = self._by_app.get(str(target).lower())
         if not shard:
             return []
         return list(shard)
+
+    def tail_frames(self, target=None, n=1000):
+        """
+        只取尾部 n 帧（v1.2.0 P0-3）。
+
+        统计/曲线只吃尾部 1000/2500 帧时用它，不要先 visible_frames()
+        全量复制再切片。返回新 list（元素是共享的 FrameRecord，只读，
+        不得修改帧对象或返回的列表所指的内部状态）。
+        target 的含义与 visible_frames 相同；target="__game__" 表示
+        只取「像游戏」的帧的尾部（等价于 game_frames()[-n:]）。
+        """
+        self._ensure_index()
+        if n is None or n <= 0:
+            return []
+        if target == "__game__":
+            return self.game_frames_tail(n)
+        if isinstance(target, (list, tuple, set)):
+            keys = []
+            for item in target:
+                k = str(item or "").strip().lower()
+                if k and k not in keys:
+                    keys.append(k)
+            if not keys:
+                return []
+            if len(keys) == 1:
+                target = keys[0]
+            else:
+                return list(self._merged_multi(keys)[-n:])
+        if not target or target in ("all", "自动锁定主游戏"):
+            refs = self._f_refs
+            lo = max(self._f_start, len(refs) - n)
+            return list(refs[lo:])
+        shard = self._by_app.get(str(target).lower())
+        if not shard:
+            return []
+        if len(shard) <= n:
+            return list(shard)
+        # deque 不支持切片：从尾部倒序取 n 个再翻回来，O(n) 不碰头部
+        out = list(itertools.islice(reversed(shard), n))
+        out.reverse()
+        return out
+
+    def game_frames_tail(self, n=1000):
+        """
+        只取「像游戏」的帧的尾部 n 帧（v1.2.0 P0-3），等价于
+        game_frames()[-n:]，但不做全量列表推导：从并行索引尾部
+        倒序收集，集满 n 个即停（最坏仍全量扫描，但不分配大列表）。
+        """
+        self._ensure_index()
+        if n is None or n <= 0:
+            return []
+        out = []
+        refs = self._f_refs
+        for i in range(len(refs) - 1, self._f_start - 1, -1):
+            f = refs[i]
+            if (f.app or "").lower() not in NON_GAME_PROCESSES:
+                out.append(f)
+                if len(out) >= n:
+                    break
+        out.reverse()
+        return out
 
     def game_frames(self):
         """
@@ -609,9 +750,13 @@ class FrameStore:
         「95 帧 + 周期性尖峰」——那其实是桌面合成器的抖动，不是游戏（用户截图即此）。
         【注意】`<unknown>` 不能剔除：全屏独占的游戏（如 GTA5）常常正是以
         `<unknown>` 上报 Application，剔掉就等于永远侦测不到。
+
+        【v1.2.0 P0-3】内容与原来逐帧推导完全一致，改走 `_f_refs`
+        并行索引（list 迭代快于 deque 迭代）；只想要尾部时用
+        game_frames_tail(n)，不要全量取了再切片。
         """
         self._ensure_index()
-        return [f for f in self.frames
+        return [f for f in self._f_refs[self._f_start:]
                 if (f.app or "").lower() not in NON_GAME_PROCESSES]
 
     def dominant_app(self):
@@ -649,9 +794,29 @@ class FrameStore:
 
         【性能】带缓存：帧集合未变化时直接复用上次结果，
         绝不每 tick 都重建 numpy 数组（UI 侧还会进一步降频调用）。
+
+        【v1.2.0 P0-3】frames=None 时不再 `list(self.frames)` 全量复制
+        （10 万帧里 99% 立即被丢弃）：只从 `_f_refs` 并行索引切尾部
+        METRIC_WINDOW(1000) 帧。显式传入 frames 时行为不变。
         """
         if frames is None:
-            frames = list(self.frames)
+            self._ensure_index()
+            n = len(self.frames)
+            last = self._f_refs[-1] if n else None
+            cache = self._metric_cache
+            if cache is not None and cache[0] == n and (n == 0 or cache[1] is last):
+                return cache[2]
+            if n < 5:
+                m = {"avg_fps": 0.0, "low1_fps": 0.0, "low01_fps": 0.0,
+                     "smooth_pct": 100.0, "stutter_pct": 0.0, "severe_pct": 0.0,
+                     "gpu_busy_pct": 0.0, "total_frames": n, "low01_degraded": True}
+                self._metric_cache = (n, last, m)
+                return m
+            # 只取尾部窗口，不复制全量帧列表
+            refs = self._f_refs
+            lo = max(self._f_start, len(refs) - self.METRIC_WINDOW)
+            recent = list(refs[lo:])
+            return self._summary_metrics_recent(recent, n, last)
         n = len(frames)
         cache = self._metric_cache
         if cache is not None and cache[0] == n and (n == 0 or cache[1] is frames[-1]):
@@ -663,6 +828,10 @@ class FrameStore:
             self._metric_cache = (n, frames[-1] if n else None, m)
             return m
         recent = frames[-self.METRIC_WINDOW:]
+        return self._summary_metrics_recent(recent, n, frames[-1])
+
+    def _summary_metrics_recent(self, recent, n, last):
+        """由尾部窗口帧算指标卡（summary_metrics 的公共后半段，口径不变）。"""
         fts = np.fromiter((f.frametime for f in recent), dtype=np.float64, count=len(recent))
         avg_ft = float(np.mean(fts))
         avg_fps = 1000.0 / avg_ft if avg_ft > 0 else 0.0
@@ -690,7 +859,7 @@ class FrameStore:
             "total_frames": n,
             "low01_degraded": degraded,
         }
-        self._metric_cache = (n, frames[-1], m)
+        self._metric_cache = (n, last, m)
         return m
 
     def shader_activity(self, ts, window=1.0):
@@ -718,6 +887,10 @@ class FrameStore:
     def update_baseline(self, frames):
         self.baseline.update(frames, self.snapshot_for)
         # 基线变了 → 会话级归因的判定阈值也变了 → 缓存失效
+        # 【v1.2.0 P0-1】尖峰索引这里不清：基线上升时旧索引是超集，
+        # session_correlations 调用时按当前阈值过滤即可；基线下降时
+        # 那里按 _spike_base_ft 下界检测到并全量重建。update_baseline
+        # 每 200ms 调一次，清索引会让增量收益全丢。
         self._corr_cache = None
 
     def count_spikes(self, threshold):
@@ -744,9 +917,10 @@ class FrameStore:
         """
         【会话级归因统计】—— 比单帧归因更可信。
 
-        【性能】带缓存：帧集合与基线都没变时直接复用上次结果。
-        原实现每 tick 要对「所有卡顿帧 × 5 个判定条件」全量重算
-        （实测 2.5ms/tick，是 UI 线程第一大热点）。
+        【性能】带缓存：尖峰版本号与基线都没变、且快照已覆盖最晚尖峰的
+        证据窗口时直接复用上次结果。原实现每 tick 要对「所有卡顿帧 × 5 个
+        判定条件」全量重算（实测 2.5ms/tick，是 UI 线程第一大热点），
+        且缓存键含帧数、实时采集下永不命中。
 
         【评审·Claude 建议 11】0.4s 的硬件采样粒度根本对不上几十毫秒的卡顿，
         单帧"元凶判定"本质上只是相关性推测，措辞不该那么肯定。
@@ -754,23 +928,58 @@ class FrameStore:
         爆发时间重合（78%）」—— 这是可验证的证据强度。
 
         返回：每个诱因的 {卡顿次数, 重合次数, 命中率, 置信度描述}
-        """
-        frames = frames if frames is not None else list(self.frames)
-        if len(frames) < 30:
-            return {}
-        base_ft = self.baseline.base_frametime
-        if base_ft <= 0:
-            return {}
-        # 缓存命中条件：帧集合未变（数量 + 末帧对象）且基线未变
-        cache = self._corr_cache
-        if cache is not None and cache[0] == len(frames) \
-                and (cache[1] is frames[-1]) and cache[2] == base_ft:
-            return cache[3]
 
-        # 1) 找出所有卡顿帧（帧耗时 ≥ 1.8× 基线）
-        spikes = [f for f in frames if f.frametime >= base_ft * 1.8]
-        if not spikes:
-            return {}
+        【v1.2.0 P0-1】默认路径走增量尖峰索引（add_frame 维护）+ 版本号
+        缓存，不再每 inspect 全量复制/扫描 10 万帧；显式传 frames 时
+        仍走全量扫描。缓存失效条件见 _rebuild_spike_index 与
+        update_baseline：基线更新清缓存、基线下降重建索引、帧挤出
+        窗口时索引同步移出、直接改 store.frames 时 _rebuild_index
+        重建索引；目标进程切换不影响本统计（它只看全部帧）。
+        """
+        # 【v1.2.0 P0-1】显式传 frames 时走原来的全量扫描（口径不变，
+        # 仅 _swap_kind 按帧缓存）；默认（inspect 调用的路径）走增量
+        # 尖峰索引，不再 list() 全量复制 + 全量扫 10 万帧。
+        _default = frames is None
+        _settled = False
+        if _default:
+            self._ensure_index()
+            if len(self.frames) < 30:
+                return {}
+            base_ft = self.baseline.base_frametime
+            if base_ft <= 0:
+                return {}
+            # 索引失配 / 基线下降 → 全量重建（精确性优先）
+            if self._spike_dirty or self._spike_base_ft <= 0 \
+                    or base_ft < self._spike_base_ft:
+                self._rebuild_spike_index(base_ft)
+            # 超集过滤：基线上升时旧索引含阈值外的帧，按当前阈值过滤后精确
+            thr = base_ft * 1.8
+            spikes = [f for f in self._spike_index if f.frametime >= thr]
+            if not spikes:
+                return {}
+            # 缓存键 = 尖峰版本号 + 基线 + 快照驱逐计数（普通帧只追加时
+            # 版本号不变，直接命中）。另要求快照已覆盖最晚尖峰的 ±1s
+            # 证据窗口（着色器 ±1.0s / 交换 ±0.6s），否则新到的快照还
+            # 可能改写判定，本次只算不缓存。
+            if self._snap_ts:
+                _settled = self._snap_ts[-1] >= spikes[-1].wall_ts + 1.0
+            cache = self._corr_cache
+            if _settled and cache is not None \
+                    and cache[0] == self._spike_version \
+                    and cache[1] == base_ft \
+                    and cache[2] == self._snap_evicts:
+                return cache[3]
+        else:
+            frames = list(frames)
+            if len(frames) < 30:
+                return {}
+            base_ft = self.baseline.base_frametime
+            if base_ft <= 0:
+                return {}
+            # 1) 找出所有卡顿帧（帧耗时 ≥ 1.8× 基线）
+            spikes = [f for f in frames if f.frametime >= base_ft * 1.8]
+            if not spikes:
+                return {}
         total = len(spikes)
 
         # 2) 每个诱因的判定条件（与诊断卡保持一致的口径）
@@ -816,17 +1025,30 @@ class FrameStore:
                 return False
             return hw.page_in > self.baseline.base_page_in + 40.0
 
+        # 【v1.2.0 P0-1】一次 inspect 内 _swap_kind(f) 的结果按帧缓存：
+        # 原来 is_swap_disk 与 is_dwm_present 各调一次 _swap_kind，
+        # 同一尖峰帧的 snapshots_between + sample + classify 被算两遍。
+        # 缓存只活在这一次 session_correlations 调用内（快照会继续到，
+        # 跨调用缓存会过期），判定结果与原来逐字相同。
+        _swap_cache = {}
+
         def _swap_kind(f):
             """v1.1.0：本帧 ±0.6s 窗口内的交换证据（无数据返回空串）"""
+            key = id(f)
+            if key in _swap_cache:
+                return _swap_cache[key]
             try:
                 snaps = self.snapshots_between(f.wall_ts - swapdiag.SAMPLE_WINDOW_S,
                                                f.wall_ts + swapdiag.SAMPLE_WINDOW_S)
                 ev = swapdiag.sample(snaps)
                 if not ev.get("n"):
-                    return ""
-                return swapdiag.classify(ev, f.frametime, base_ft)["kind"]
+                    kind = ""
+                else:
+                    kind = swapdiag.classify(ev, f.frametime, base_ft)["kind"]
             except Exception:
-                return ""
+                kind = ""
+            _swap_cache[key] = kind
+            return kind
 
         def is_swap_disk(f):
             return _swap_kind(f) == "swap"
@@ -872,8 +1094,30 @@ class FrameStore:
             else:
                 conf = "极低（可能是巧合）"
             out[name] = {"hits": hit, "total": total, "rate": rate, "confidence": conf}
-        self._corr_cache = (len(frames), frames[-1], base_ft, out)
+        if _default and _settled:
+            self._corr_cache = (self._spike_version, base_ft,
+                                self._snap_evicts, out)
         return out
+
+    def _rebuild_spike_index(self, base_ft):
+        """
+        全量重建增量尖峰索引（v1.2.0 P0-1）。
+
+        只在两种情况下走：基线下降（阈值降低，旧索引可能漏帧）或索引
+        失配（_rebuild_index 已直接重建，这里不再重复）。重建只做
+        一次浮点比较，不做任何快照判定；重建后 _spike_base_ft 记为
+        当前基线（下界），之后基线上升时旧索引是超集，调用时过滤即可。
+        """
+        thr = base_ft * 1.8 if base_ft > 0 else 0.0
+        idx = deque()
+        if thr > 0:
+            for f in self.frames:
+                if f.frametime >= thr:
+                    idx.append(f)
+        self._spike_index = idx
+        self._spike_base_ft = base_ft if base_ft > 0 else 0.0
+        self._spike_dirty = False
+        self._spike_version += 1
 
 
 class SnapshotDiffInspector:
@@ -884,6 +1128,7 @@ class SnapshotDiffInspector:
     """
 
     @staticmethod
+    @timed("inspect")
     def inspect(frame: FrameRecord, store: FrameStore):
         base = store.baseline
         hw = store.snapshot_for(frame.hw_seq)

@@ -130,8 +130,13 @@ def _set_cells(table, cells):
                 table.setItem(r, c, item)
             if item.text() != (text or ""):
                 item.setText(text or "")
-            item.setData(Qt.ItemDataRole.ForegroundRole,
-                         QtGui.QColor(fg) if fg else None)
+            # v1.2.0 P1-3：前景色也没变时不调 setData（原来每格每刷都调一次）
+            new_fg = QtGui.QColor(fg) if fg else None
+            cur = item.data(Qt.ItemDataRole.ForegroundRole)
+            cur_rgba = cur.rgba() if isinstance(cur, QtGui.QColor) else None
+            new_rgba = new_fg.rgba() if new_fg is not None else None
+            if cur_rgba != new_rgba:
+                item.setData(Qt.ItemDataRole.ForegroundRole, new_fg)
 
 
 # ==============================================================================
@@ -184,6 +189,9 @@ class _Page(QWidget):
         self._level = "unknown"
         self._verdict_text = ""
         self._advice_text = ""
+        # v1.2.0 P1-3：_paint_verdict/_base_restyle 的样式表内容缓存
+        self._verdict_css = None
+        self._base_css = None
         self._base_restyle()
 
     # ---------------- 供子类实现 ----------------
@@ -216,22 +224,32 @@ class _Page(QWidget):
         th = T.CURRENT_THEME
         col = QtGui.QColor(getattr(th, _LEVEL_ROLE.get(self._level, "fg"), th.fg))
         # 状态胶囊：同色系低透明度底 + 600 字重，避免"细体小灰字"
-        self.lbl_verdict.setStyleSheet(
-            "font-size: 12px; font-weight: 600; color: %s;"
-            " background-color: rgba(%d,%d,%d,38);"
-            " border-radius: 9px; padding: 2px 10px;"
-            % (col.name(), col.red(), col.green(), col.blue()))
+        # v1.2.0 P1-3：内容没变不重设（set_verdict 每刷都调这里）；主题切换时
+        # 颜色变了 → 内容变了 → 自然重刷。
+        css = ("font-size: 12px; font-weight: 600; color: %s;"
+               " background-color: rgba(%d,%d,%d,38);"
+               " border-radius: 9px; padding: 2px 10px;"
+               % (col.name(), col.red(), col.green(), col.blue()))
+        if css == self._verdict_css:
+            return
+        self._verdict_css = css
+        self.lbl_verdict.setStyleSheet(css)
 
     def _base_restyle(self):
         th = T.CURRENT_THEME
-        self.setStyleSheet(
+        # v1.2.0 P1-3：内容没变不重设；主题切换时颜色变了自然重刷。
+        css = (
             "QWidget#PageCard { background-color: %s; border: 1px solid %s;"
-            " border-radius: 8px; }" % (th.panel, th.border))
-        self.lbl_title.setStyleSheet(
-            "font-size: 16px; font-weight: 600; color: %s;" % th.accent)
+            " border-radius: 8px; }" % (th.panel, th.border),
+            "font-size: 16px; font-weight: 600; color: %s;" % th.accent,
+            "font-size: 11px; font-weight: 500; color: %s;" % th.dim,
+        )
+        if css != self._base_css:
+            self._base_css = css
+            self.setStyleSheet(css[0])
+            self.lbl_title.setStyleSheet(css[1])
+            self.lbl_advice.setStyleSheet(css[2])
         self._paint_verdict()
-        self.lbl_advice.setStyleSheet(
-            "font-size: 11px; font-weight: 500; color: %s;" % th.dim)
 
 
 # ==============================================================================
@@ -484,6 +502,10 @@ class CpuPage(_Page):
             self.trend.update()
         except Exception:
             pass
+        try:
+            self.bars.update()
+        except Exception:
+            pass
 
 
 # ==============================================================================
@@ -638,6 +660,12 @@ class GpuPage(_Page):
             self.kv.restyle(th)
         except Exception:
             pass
+        # v1.2.0：换肤时强制重绘（去重后 set_value 可能跳过 update）
+        for _w in (self.ring, self.bar_clock, self.split):
+            try:
+                _w.update()
+            except Exception:
+                pass
         self.lbl_proc.setStyleSheet(
             "font-size: 13px; font-weight: 600; color: %s; margin-bottom: 6px;" % th.fg)
 
@@ -862,6 +890,13 @@ class MemPage(_Page):
             self.kv.restyle(th)
         except Exception:
             pass
+        # v1.2.0：换肤时强制重绘（去重后 set_value 可能跳过 update）
+        for _w in (self.ring, self.bar_pg_in, self.bar_pg_out, self.bar_io,
+                   self.bar_pf, self.bar_disk):
+            try:
+                _w.update()
+            except Exception:
+                pass
 
 
 # ==============================================================================
@@ -985,6 +1020,12 @@ class NetPage(_Page):
             self.kv.restyle(th)
         except Exception:
             pass
+        # v1.2.0：换肤时强制重绘（去重后 set_rates/set_active 可能跳过 update）
+        for _w in (self.bars, self.dot):
+            try:
+                _w.update()
+            except Exception:
+                pass
         self.lbl_dot.setStyleSheet("font-size: 11px; color: %s;" % th.dim)
 
 

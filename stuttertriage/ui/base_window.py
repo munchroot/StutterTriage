@@ -18,6 +18,7 @@ stuttertriage.ui.main_window.StutterTriageWindow 重新实现（GamePP 风格）
 
 import os
 import csv
+import itertools
 import time
 import tempfile
 import math
@@ -45,6 +46,7 @@ from ..hotkeys import GlobalHotkeyManager, parse_hotkey
 from ..models import Event, FrameRecord
 from .. import swapdiag
 from ..perfmon import align as perfmon_align, write_template as perfmon_write_template
+from ..timing import timed
 from ..theme import CHART_STYLE_CAPFRAMEX, CHART_STYLE_HUD, FONT_FAMILY, PG_MENU_ZH, THEME_DEEP_SPACE, THEME_PRESETS, _mix, apply_theme_to_globals, theme_from_custom_bg
 from .pages import _set_cells
 from ..utils import BoundedQueue, DIAG, is_na, safe_float
@@ -54,6 +56,113 @@ from .. import theme as T_mod
 _bind_theme_globals(globals())
 from ..consts import bind_globals as _bind_const_globals
 _bind_const_globals(globals())
+
+
+# ==============================================================================
+# v1.2.0 P0-5：CSV 后台写出（不冻结界面）
+# ==============================================================================
+_CSV_EXPORT_CHUNK = 4096  # 每批从帧队列取的引用数：流式写盘，不全量 list()
+
+
+class _CsvExportSignals(QtCore.QObject):
+    """导出后台线程 → UI 线程的信号桥。
+
+    Qt 信号跨线程自动排队，槽函数一定在 UI 线程执行，
+    所以完成提示 / 按钮恢复 / 进度条更新都安全。
+    """
+
+    progress = QtCore.pyqtSignal(int, int)   # 已写帧数, 导出开始时的总帧数
+    finished = QtCore.pyqtSignal(object)     # 结果 dict
+
+
+class CsvBackgroundWriter:
+    """在**后台线程**流式写记录 CSV（复用 CsvBackgroundReader 的模式）。
+
+    daemon 线程 + progress_cb + done/error；写临时文件、成功后
+    os.replace 原子替换目标文件；取消/失败时删临时文件、不动已有目标文件。
+    """
+
+    def __init__(self, window, path, progress_cb=None, finished_cb=None):
+        self.window = window
+        self.path = path
+        self.progress_cb = progress_cb
+        self.finished_cb = finished_cb
+        self.error = ""
+        self.done = False
+        self.cancelled = False
+        self.count = 0
+        self.total = 0
+        self._cancel = threading.Event()
+        self._thread = None
+        # 临时文件与目标文件同目录：os.replace 才能原子替换；
+        # 目标文件被其它程序锁住时 replace 会失败走 error，不会丢已有文件。
+        fd, tmp = tempfile.mkstemp(prefix=".stuttertriage_export_", suffix=".tmp",
+                                   dir=os.path.dirname(os.path.abspath(path)) or ".")
+        os.close(fd)
+        self.tmp_path = tmp
+
+    # ---------------- 运行 ----------------
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name="CsvBackgroundWriter", daemon=True)
+        self._thread.start()
+        return self
+
+    def request_cancel(self):
+        """请求取消：写完当前块就停，不替换目标文件。"""
+        self._cancel.set()
+
+    def is_alive(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def wait(self, timeout=None):
+        if self._thread is not None:
+            self._thread.join(timeout)
+        return self.done
+
+    def _emit_progress(self, done, total):
+        if self.progress_cb:
+            try:
+                self.progress_cb(int(done), int(total))
+            except Exception:
+                pass
+
+    def _run(self):
+        result = {"path": self.path, "count": 0, "total": 0, "error": "", "cancelled": False}
+        try:
+            self.total = len(self.window.store.frames)
+            result["total"] = self.total
+            with open(self.tmp_path, "w", encoding="utf-8-sig", newline="") as f:
+                count, total = self.window._write_record_rows(
+                    f, cancel=self._cancel, progress_cb=self._emit_progress)
+                self.count = count
+                result["count"] = count
+                result["total"] = total
+            if self._cancel.is_set():
+                result["cancelled"] = True
+                self.cancelled = True
+            elif count < total:
+                # 导出期间会话被清空/重置：只写出一部分，不能当成功交差
+                result["error"] = "导出期间会话数据发生变化（帧被清空或重置），只写出 %d/%d 帧" % (count, total)
+                self.error = result["error"]
+            else:
+                os.replace(self.tmp_path, self.path)
+                self.tmp_path = None  # 已转正，不再删除
+        except Exception as ex:
+            result["error"] = str(ex)
+            self.error = result["error"]
+        finally:
+            if self.tmp_path is not None:
+                try:
+                    if os.path.exists(self.tmp_path):
+                        os.remove(self.tmp_path)
+                except Exception:
+                    pass
+            self.done = True
+            if self.finished_cb:
+                try:
+                    self.finished_cb(result)
+                except Exception:
+                    pass
 
 
 class StutterTriageWindowBase(QMainWindow):
@@ -97,6 +206,14 @@ class StutterTriageWindowBase(QMainWindow):
         self._placed_once = set()
         # ---- UI 侧缓存（避免每 tick 重复计算 / 重建控件）----
         self._style_cache = {}            # 控件 id → 上次样式串（避免重复 setStyleSheet）
+        # ---- v1.2.0 P0-5：后台导出状态（同一时间只跑一份导出）----
+        self._export_writer = None        # 进行中的 CsvBackgroundWriter，没有时为 None
+        self._export_signals = None       # 本次导出的信号桥（留引用防 GC）
+        self._export_done_cb = None       # 本次导出的完成回调（UI 线程执行）
+        self._align_pending = None        # perfmon 对齐等待临时 CSV 时暂存 {pf, rec}
+        # ---- v1.2.0 P1-5：透明度滑杆防抖状态 ----
+        self._opacity_dirty = False       # 滑杆改过、还没落盘
+        self._opacity_save_timer = None   # 300ms 防抖单发定时器（懒创建）
 
         # ---- 后台线程 ----
         # 硬件探针一直跑（未采集时也显示 CPU/显卡心跳，见 _drain_hardware_only）
@@ -1145,12 +1262,56 @@ class StutterTriageWindowBase(QMainWindow):
 
         【与 v1.0.0 的关系】列只增不改：前 13 列保持不变，SwapVerdict 等新列追加在后面。
         `SwapVerdict` 只对尖峰帧（≥33ms）做判定 —— 平稳帧不必计算，导出更快。
+
+        【v1.2.0 P0-5】同步入口保留（测试与问 AI 路径直接调用，语义不变）；
+        行格式化走流式 `_write_record_rows`，与后台导出同一份代码、同一份输出。
+        界面上的「导出 CSV」请走 `_export_csv`（后台线程）。
         """
-        frames = list(self.store.frames)
         with open(path, "w", encoding="utf-8-sig", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(self.RECORD_COLS)
-            for fr in frames:
+            count, _total = self._write_record_rows(f)
+        return count
+
+    def _write_record_rows(self, f, cancel=None, progress_cb=None):
+        """流式写出全部记录行（v1.2.0 P0-5：边读边写，不全量 list()）。
+
+        分块从帧队列取引用（每块 `_CSV_EXPORT_CHUNK` 个），写完一块再取下一块；
+        每块复制是单次 C 级操作（`list(islice(...))`），执行期间持有 GIL，
+        UI 线程写 store 的 append 不会插进来；块与块之间没有存活的迭代器，
+        所以采集中的追加不会让迭代器抛错。返回 (已写帧数, 导出开始时的总帧数)。
+        cancel 被置位时提前返回（调用方负责丢弃临时文件、不替换目标文件）。
+        注意：导出期间若 10 万帧环形队列已满且仍在采集、旧帧被挤出，
+        块边界可能少量重复/漏写；导出开始后暂停采集可完全避免。
+        """
+        w = csv.writer(f)
+        w.writerow(self.RECORD_COLS)
+        frames = self.store.frames
+        total = len(frames)
+        if total == 0:
+            if progress_cb is not None:
+                try:
+                    progress_cb(0, 0)
+                except Exception:
+                    pass
+            return 0, 0
+        # 【P0-5】一次导出内按帧缓存 swap 判定：同一帧（idx 会话内唯一）最多算一次。
+        # inspect 的缓存复用不了：session_correlations 里的 _swap_kind 是局部闭包，
+        # _corr_cache 只存聚合计数，没有逐帧 verdict 可取；这里至少保证导出内不重复算。
+        swap_cache = {}
+        done = 0
+        while done < total:
+            if cancel is not None and cancel.is_set():
+                return done, total
+            try:
+                chunk = list(itertools.islice(frames, done, done + _CSV_EXPORT_CHUNK))
+            except RuntimeError:
+                # deque 在迭代中途被改（本项目 store 只在 UI 线程写，正常走不到这里）
+                try:
+                    chunk = list(itertools.islice(frames, done, done + _CSV_EXPORT_CHUNK))
+                except RuntimeError:
+                    return done, total
+            if not chunk:
+                break
+            for fr in chunk:
                 hw = self.store.snapshot_for(fr.hw_seq)
 
                 def g(name, default=0.0):
@@ -1162,15 +1323,20 @@ class StutterTriageWindowBase(QMainWindow):
 
                 verdict = ""
                 if fr.frametime >= swapdiag.SPIKE_ABS_MS and hw is not None:
-                    try:
-                        snaps = self.store.snapshots_between(
-                            fr.wall_ts - swapdiag.SAMPLE_WINDOW_S,
-                            fr.wall_ts + swapdiag.SAMPLE_WINDOW_S) or [hw]
-                        res = swapdiag.classify(swapdiag.sample(snaps), fr.frametime,
-                                                self.store.baseline.base_frametime)
-                        verdict = res["kind"]
-                    except Exception:
-                        verdict = ""
+                    key = fr.idx
+                    if key in swap_cache:
+                        verdict = swap_cache[key]
+                    else:
+                        try:
+                            snaps = self.store.snapshots_between(
+                                fr.wall_ts - swapdiag.SAMPLE_WINDOW_S,
+                                fr.wall_ts + swapdiag.SAMPLE_WINDOW_S) or [hw]
+                            res = swapdiag.classify(swapdiag.sample(snaps), fr.frametime,
+                                                    self.store.baseline.base_frametime)
+                            verdict = res["kind"]
+                        except Exception:
+                            verdict = ""
+                        swap_cache[key] = verdict
                 w.writerow([
                     fr.idx, "%.4f" % fr.t, fr.app, "%.3f" % fr.frametime, "%.1f" % fr.fps,
                     "%.3f" % fr.gpu_busy, "%.3f" % fr.cpu_busy, "%.3f" % fr.gpu_busy_ratio,
@@ -1199,22 +1365,127 @@ class StutterTriageWindowBase(QMainWindow):
                     "%.2f" % g("game_pf_s"),
                     verdict,
                 ])
-        return len(frames)
+                done += 1
+            if progress_cb is not None:
+                try:
+                    progress_cb(done, total)
+                except Exception:
+                    pass
+        if progress_cb is not None:
+            try:
+                progress_cb(done, total)
+            except Exception:
+                pass
+        return done, total
 
     def _export_csv(self):
+        """界面导出入口（v1.2.0 P0-5：后台线程写，写完回 UI 线程弹提示）。"""
         path, _ = QFileDialog.getSaveFileName(self, "导出当前帧与诊断数据", "stuttertriage_record.csv", "CSV Files (*.csv)")
         if not path:
             return
-        try:
-            n = self._write_record_csv(path)
+        if getattr(self, "_closing", False):
+            return
+
+        def _done(result):
+            if getattr(self, "_closing", False):
+                return
+            if result.get("cancelled"):
+                return
+            if result.get("error"):
+                QMessageBox.critical(self, "导出失败", "写入文件出错: %s" % result["error"])
+                return
+            n = result.get("count", 0)
             QMessageBox.information(
                 self, "导出成功",
                 "已成功导出 %d 帧对账数据！\n\n"
                 "1.1.0 新增：绝对时间戳 WallClock、页面文件占用、硬缺页、磁盘延迟/队列、"
                 "DWM 占用、目标进程工作集与 SwapVerdict（尖峰帧的内存交换判定）。\n"
                 "配合 perfmon 同步录制，可在设置页点「对齐 perfmon CSV…」做时间对齐。" % n)
+
+        if not self._export_csv_async(path, _done):
+            QMessageBox.information(self, "正在导出", "上一份 CSV 还在导出，请等它完成后再导出。")
+
+    def _export_csv_async(self, path, done_cb=None):
+        """后台线程写记录 CSV；完成/失败/取消后在 UI 线程调 done_cb(result)。
+
+        result: {"path", "count", "total", "error", "cancelled"}。
+        已有导出在跑时返回 False（调用方提示用户稍候），否则返回 True。
+        问 AI 路径若仍直接调 `_write_record_csv`，走的是同步入口，不受这里的互斥影响。
+        """
+        try:
+            cur = getattr(self, "_export_writer", None)
+            if cur is not None and cur.is_alive():
+                return False
+        except Exception:
+            pass
+        try:
+            signals = _CsvExportSignals(self)
+            signals.progress.connect(self._on_export_progress)
+            signals.finished.connect(self._on_export_finished)
+            writer = CsvBackgroundWriter(
+                self, path,
+                progress_cb=lambda d, t: signals.progress.emit(int(d), int(t)),
+                finished_cb=lambda r: signals.finished.emit(r))
         except Exception as ex:
-            QMessageBox.critical(self, "导出失败", "写入文件出错: %s" % ex)
+            QMessageBox.critical(self, "导出失败", "无法开始导出: %s" % ex)
+            return False
+        self._export_signals = signals
+        self._export_done_cb = done_cb
+        self._export_writer = writer
+        self._set_export_ui_busy(True)
+        try:
+            bar = getattr(self, "progress_import", None)
+            if bar is not None:
+                bar.setVisible(True)
+                bar.setRange(0, 0)
+                bar.setValue(0)
+        except Exception:
+            pass
+        writer.start()
+        return True
+
+    def _on_export_progress(self, done, total):
+        """UI 线程：更新导出进度条（后台线程经信号发来）。"""
+        try:
+            bar = getattr(self, "progress_import", None)
+            if bar is None:
+                return
+            bar.setVisible(True)
+            if total and total > 0:
+                bar.setRange(0, int(total))
+                bar.setValue(min(int(done), int(total)))
+            else:
+                bar.setRange(0, 0)
+        except Exception:
+            pass
+
+    def _on_export_finished(self, result):
+        """UI 线程：导出收尾 —— 恢复按钮/进度条，再把结果交给调用方。"""
+        self._export_writer = None
+        try:
+            bar = getattr(self, "progress_import", None)
+            if bar is not None:
+                bar.setVisible(False)
+        except Exception:
+            pass
+        self._set_export_ui_busy(False)
+        cb = getattr(self, "_export_done_cb", None)
+        self._export_done_cb = None
+        if cb is not None:
+            try:
+                cb(result)
+            except Exception as ex:
+                DIAG.report("_on_export_finished.cb", ex)
+
+    def _set_export_ui_busy(self, busy):
+        """导出期间置灰导出相关按钮（菜单里的导出项在 main_window，设置页的对齐按钮在这里）。"""
+        for attr in ("act_export", "btn_pm_align"):
+            try:
+                w = getattr(self, attr, None)
+                if w is not None:
+                    w.setEnabled(not busy)
+            except Exception:
+                pass
 
     # ---- v1.1.0：perfmon 同步录制 / 对齐 ----
     def _export_perfmon_template(self):
@@ -1245,24 +1516,50 @@ class StutterTriageWindowBase(QMainWindow):
         改进建议书里的「两份 CSV 用时间戳对齐」就是这一步：
         帧日志优先用**当前会话实时导出的临时文件**（一定带 WallClock），
         没有实时数据时才让用户手动挑一份旧日志。
+
+        【v1.2.0 P0-5】临时帧日志走后台线程写（`_export_csv_async`），
+        写完再回 UI 线程跑对齐；对齐本身仍是同步的（perfmon.py 的活，不在本任务内）。
         """
         pf, _ = QFileDialog.getOpenFileName(self, "选择 perfmon / logman 导出的 CSV", "",
                                             "CSV Files (*.csv)")
         if not pf:
             return
-        rec = ""
         try:
-            frames = list(self.store.frames)
-            if frames:
-                rec = os.path.join(tempfile.gettempdir(),
-                                   "stuttertriage_record_%s.csv" % time.strftime("%Y%m%d_%H%M%S"))
-                self._write_record_csv(rec)
-            else:
-                rec, _sel = QFileDialog.getOpenFileName(
-                    self, "当前没有实时数据，请选择一份帧日志 CSV（1.1.0 导出）", "",
-                    "CSV Files (*.csv)")
-                if not rec:
-                    return
+            has_frames = len(self.store.frames) > 0
+        except Exception:
+            has_frames = False
+        if not has_frames:
+            rec, _sel = QFileDialog.getOpenFileName(
+                self, "当前没有实时数据，请选择一份帧日志 CSV（1.1.0 导出）", "",
+                "CSV Files (*.csv)")
+            if not rec:
+                return
+            self._align_perfmon_run(rec, pf)
+            return
+        rec = os.path.join(tempfile.gettempdir(),
+                           "stuttertriage_record_%s.csv" % time.strftime("%Y%m%d_%H%M%S"))
+        self._align_pending = {"pf": pf, "rec": rec}
+
+        def _done(result):
+            pending = getattr(self, "_align_pending", None) or {}
+            self._align_pending = None
+            if getattr(self, "_closing", False):
+                return
+            if result.get("cancelled"):
+                QMessageBox.information(self, "对齐已取消", "临时帧日志没写完，对齐已取消。")
+                return
+            if result.get("error"):
+                QMessageBox.critical(self, "对齐失败", "临时帧日志写出失败: %s" % result["error"])
+                return
+            self._align_perfmon_run(pending.get("rec") or rec, pending.get("pf") or pf)
+
+        if not self._export_csv_async(rec, _done):
+            self._align_pending = None
+            QMessageBox.information(self, "正在导出", "上一份 CSV 还在导出，请等它完成后再点对齐。")
+
+    def _align_perfmon_run(self, rec, pf):
+        """临时帧日志已就绪（或用户手动挑了一份）→ 跑对齐并弹结果。"""
+        try:
             out_path = os.path.splitext(pf)[0] + "_aligned.csv"
             res = perfmon_align(rec, pf, out_path)
             msg = "%s\n\n合并 CSV：\n%s" % (res.get("summary", ""), res.get("out_csv") or "（未写出）")
@@ -1850,6 +2147,7 @@ class StutterTriageWindowBase(QMainWindow):
         self.slider_float_opacity.setValue(max(30, min(100, op)))
         self.lbl_float_opacity.setText("%d%%" % self.slider_float_opacity.value())
         self.slider_float_opacity.valueChanged.connect(self._on_float_opacity_changed)
+        self.slider_float_opacity.sliderReleased.connect(self._on_float_opacity_released)
         op_row.addWidget(self.slider_float_opacity)
         op_row.addWidget(self.lbl_float_opacity)
         self._settings_row(cv, "透明度", op_wrap, "30% 接近透明，100% 完全不透明")
@@ -2034,7 +2332,13 @@ class StutterTriageWindowBase(QMainWindow):
             DIAG.report("_on_float_enabled_toggled.apply", ex)
 
     def _on_float_opacity_changed(self, value):
-        """透明度滑杆 → 持久化 + 立即生效（30~100）"""
+        """透明度滑杆 → 只改内存值与悬浮窗透明度，不落盘（v1.2.0 P1-5）。
+
+        落盘策略：300ms 防抖（拖动中多次 valueChanged 只攒一次保存），
+        松开滑杆时 sliderReleased 立即保存一次；键盘/滚轮改值没有
+        sliderReleased，靠 300ms 防抖兜底。选防抖而非纯 sliderReleased，
+        是因为键盘/滚轮改值只发 valueChanged、不发 sliderReleased。
+        """
         try:
             self.lbl_float_opacity.setText("%d%%" % int(value))
         except Exception:
@@ -2042,13 +2346,50 @@ class StutterTriageWindowBase(QMainWindow):
         try:
             if getattr(self, "_ux_config", None) is not None:
                 self._ux_config.set("float_opacity", int(value))
-                self._ux_config.save()
         except Exception as ex:
             DIAG.report("_on_float_opacity_changed", ex)
+        self._opacity_dirty = True
+        self._arm_opacity_save_timer()
         try:
             self._apply_float_settings()
         except Exception:
             pass
+
+    def _arm_opacity_save_timer(self):
+        """（重）启动 300ms 防抖单发定时器，到时调 `_save_float_opacity`。"""
+        try:
+            t = getattr(self, "_opacity_save_timer", None)
+            if t is None:
+                t = QTimer(self)
+                t.setSingleShot(True)
+                t.timeout.connect(self._save_float_opacity)
+                self._opacity_save_timer = t
+            t.start(300)
+        except Exception:
+            pass
+
+    def _save_float_opacity(self):
+        """防抖到期 / 松开滑杆 / 退出时：有改动才落盘一次。"""
+        if not getattr(self, "_opacity_dirty", False):
+            return
+        cfg = getattr(self, "_ux_config", None)
+        if cfg is None:
+            return
+        try:
+            cfg.save()
+            self._opacity_dirty = False
+        except Exception as ex:
+            DIAG.report("_save_float_opacity", ex)
+
+    def _on_float_opacity_released(self):
+        """松开滑杆 → 不等 300ms，立即落盘一次（并停掉待触发的防抖）。"""
+        try:
+            t = getattr(self, "_opacity_save_timer", None)
+            if t is not None:
+                t.stop()
+        except Exception:
+            pass
+        self._save_float_opacity()
 
     def _apply_float_settings(self):
         """默认空实现：主窗口覆写（没有浮窗时也不能报错）"""
@@ -2318,6 +2659,7 @@ class StutterTriageWindowBase(QMainWindow):
             rd.done = True
             return rd
 
+    @timed("_refresh_processes")
     def _refresh_processes(self):
         """列出有窗口的进程，供用户挑选追踪目标"""
         try:
@@ -2402,6 +2744,11 @@ class StutterTriageWindowBase(QMainWindow):
         · 收尾后再 `quit()` 兜底，保证事件循环一定结束。
         """
         self._closing = True
+        # 【v1.2.0 P1-5】退出前把拖动攒下的透明度落盘（防抖还没到时间的情况）
+        try:
+            self._save_float_opacity()
+        except Exception:
+            pass
         # 【UX 新增】注销全局热键（不注销会占用 Ctrl+F9）
         try:
             if getattr(self, "_hotkey", None) is not None:
@@ -2411,6 +2758,15 @@ class StutterTriageWindowBase(QMainWindow):
         try:
             self.ui_timer.stop()
             self.proc_timer.stop()
+        except Exception:
+            pass
+        # 【v1.2.0 P0-5】有导出在跑：先取消，等它收尾（删临时文件），最多等 2 秒；
+        # 写出线程是 daemon，超时也不拦退出。
+        try:
+            _w = getattr(self, "_export_writer", None)
+            if _w is not None and _w.is_alive():
+                _w.request_cancel()
+                _w.wait(timeout=2.0)
         except Exception:
             pass
         # 【v3.1】收起进阶硬件面板 + 【v4.3】所有其它顶层窗口一起关掉

@@ -111,7 +111,8 @@ def test_brand():
     win = StutterTriageWindow()
     # v1.1.0：版本号只允许「与 pyproject/源码一致」，不再写死 1.0.0 ——
     # 升级时这里跟着 __init__ 走，避免「代码升了版本、测试还在守 1.0.0」。
-    check("__version__ 与 1.1.x 一致", stuttertriage.__version__.startswith("1.1."),
+    # v1.2.0：升到 1.2.x（计时埋点 + P0/P1 优化）。
+    check("__version__ 与 1.2.x 一致", stuttertriage.__version__.startswith("1.2."),
           stuttertriage.__version__)
     title = win.windowTitle()
     check("窗口标题带当前版本号",

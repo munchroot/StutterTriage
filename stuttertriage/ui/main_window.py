@@ -68,6 +68,7 @@ class StutterTriageWindow(StutterTriageWindowBase):
 
     FRAME_POLL = 6                   # 重活节拍（≈200ms）
     PAGE_POLL = 3                    # 页面/导航徽章刷新节拍（≈100ms）
+    CHART_POLL = 3                   # v1.2.0 P0-2：主曲线刷新节拍（≈100ms，原 33ms）
     BADGE_POLL = 6                   # 左栏徽章节拍（≈200ms）
     BANNER_HEIGHT = 96               # 顶部横幅固定高度（版面零抖动的核心常量）
 
@@ -95,6 +96,11 @@ class StutterTriageWindow(StutterTriageWindowBase):
         self.setWindowTitle("StutterTriage %s · 游戏卡顿一站式体检台" % __version__)
         self._apply_global_stylesheet()
         self._stat_cache = None
+        self._chart_last_key = None    # v1.2.0 P0-2：曲线上次画过的帧窗口
+        self._engine_badge_text = None  # v1.2.0 P1-3：引擎徽章去重缓存
+        self._engine_badge_css = None
+        self._ds_banner_key = None     # v1.2.0 P1-3：数据源横幅去重缓存
+        self._label_text_cache = {}    # v1.2.0 P1-3：瓶颈区 label 文本去重缓存
         self._last_rows = []
         self._pro_dialog = None
         self._diag_prev_frame = None
@@ -580,9 +586,17 @@ class StutterTriageWindow(StutterTriageWindowBase):
         if dropped:
             msg = "%s（队列溢出丢弃 %d 帧）" % (msg, dropped)
             color = CURRENT_THEME.warn
-        self.lbl_engine_badge.setText("● 引擎: %s" % msg)
-        self.lbl_engine_badge.setStyleSheet(
-            "color: %s; font-size: 10px; font-weight: bold;" % color)
+        # v1.2.0 P1-3：文本/样式都没变就不写（原来每 tick 各写一次）。
+        # 这里不用基类的 _set_style：_restyle_static_labels() 会直接改这块
+        # 标签的颜色，基类缓存会被它绕过而失真；自有缓存随主题切换失效（见 _apply_theme）。
+        badge_text = "● 引擎: %s" % msg
+        if badge_text != self._engine_badge_text:
+            self._engine_badge_text = badge_text
+            self.lbl_engine_badge.setText(badge_text)
+        badge_css = "color: %s; font-size: 10px; font-weight: bold;" % color
+        if badge_css != self._engine_badge_css:
+            self._engine_badge_css = badge_css
+            self.lbl_engine_badge.setStyleSheet(badge_css)
 
         self._update_data_source_banner()
         if self.is_paused:
@@ -656,11 +670,15 @@ class StutterTriageWindow(StutterTriageWindowBase):
                 try:
                     bn = bottleneck(hw0, None, getattr(hw0, "cpu_total", None))
                     self.bn_bar.set_state(bn["gpu_pct"], bn["cpu_pct"], bn["side"])
-                    self.lbl_cpu_num.setText("CPU %.0f%%" % bn["cpu_pct"])
-                    self.lbl_gpu_num.setText("显卡 %.0f%%" % bn["gpu_pct"])
-                    self.lbl_bottleneck.setText(bn.get("conclusion") or bn["text"])
-                    self.lbl_bottleneck.setToolTip(bn.get("advice") or "")
-                    self.lbl_bn_advice.setText(bn.get("advice") or "")
+                    self._set_label_text(self.lbl_cpu_num, "CPU %.0f%%" % bn["cpu_pct"],
+                                         "cpu_num")
+                    self._set_label_text(self.lbl_gpu_num, "显卡 %.0f%%" % bn["gpu_pct"],
+                                         "gpu_num")
+                    self._set_label_text(self.lbl_bottleneck,
+                                         bn.get("conclusion") or bn["text"],
+                                         "bottleneck", tooltip=bn.get("advice") or "")
+                    self._set_label_text(self.lbl_bn_advice, bn.get("advice") or "",
+                                         "bn_advice")
                 except Exception as ex:
                     DIAG.report("_refresh_ui_inner.hw_only_bn", ex)
             elif hw0 is None:
@@ -679,12 +697,21 @@ class StutterTriageWindow(StutterTriageWindowBase):
         grade = st.get("grade", "C")
 
         # ---- 曲线（仅当前页面可见时才重画，切页回来下一 tick 即恢复）----
+        # v1.2.0 P0-2：100ms 一节拍（CHART_POLL）+ 有新帧进入才刷新；
+        # FpsChart 内部再做增量追加/轴节流，33ms 全量重算不再发生。
         if page_idx == 0:
-            display = frames[-2500:]
-            # 【v1.0.1】把「稳健最高帧」当 Y 轴依据传下去：卡片的数字与图上界同一个口径，
-            # 也避免单帧 477/2554fps 的离群点把整条曲线压成一条直线。
-            self.fps_chart.update_series(display, st.get("avg_fps", 0.0),
-                                         peak_fps=st.get("max_fps"))
+            n_frames = len(frames)
+            disp_first = frames[0].idx if n_frames <= 2500 else frames[-2500].idx
+            chart_key = (disp_first, frames[-1].idx, min(n_frames, 2500))
+            if (self._env_tick % self.CHART_POLL == 0
+                    and (not self.fps_chart._frames
+                         or chart_key != self._chart_last_key)):
+                display = frames[-2500:]
+                # 【v1.0.1】把「稳健最高帧」当 Y 轴依据传下去：卡片的数字与图上界同一个口径，
+                # 也避免单帧 477/2554fps 的离群点把整条曲线压成一条直线。
+                self.fps_chart.update_series(display, st.get("avg_fps", 0.0),
+                                             peak_fps=st.get("max_fps"))
+                self._chart_last_key = chart_key
             if self._env_tick % self.FRAME_POLL == 0:
                 self._position_watermark()
 
@@ -728,13 +755,15 @@ class StutterTriageWindow(StutterTriageWindowBase):
             self._update_float_state(st, eff if not isinstance(eff, list) else "多选 %d 个" % len(eff))
 
         # ---- 瓶颈天平（改进建议书 四.2）----
+        # v1.2.0 P1-3：数字/结论/建议都是“值变了才写”（_set_label_text），
+        # 瓶颈条本身只在变化 >0.5 个百分点时才 update（见 gauge.BottleneckBar）。
         bn = bottleneck(hw, ctx.get("gpu_pct"), getattr(hw, "cpu_total", None))
         self.bn_bar.set_state(bn["gpu_pct"], bn["cpu_pct"], bn["side"])
-        self.lbl_cpu_num.setText("CPU %.0f%%" % bn["cpu_pct"])
-        self.lbl_gpu_num.setText("显卡 %.0f%%" % bn["gpu_pct"])
-        self.lbl_bottleneck.setText(bn.get("conclusion") or bn["text"])
-        self.lbl_bottleneck.setToolTip(bn.get("advice") or "")
-        self.lbl_bn_advice.setText(bn.get("advice") or "")
+        self._set_label_text(self.lbl_cpu_num, "CPU %.0f%%" % bn["cpu_pct"], "cpu_num")
+        self._set_label_text(self.lbl_gpu_num, "显卡 %.0f%%" % bn["gpu_pct"], "gpu_num")
+        self._set_label_text(self.lbl_bottleneck, bn.get("conclusion") or bn["text"],
+                             "bottleneck", tooltip=bn.get("advice") or "")
+        self._set_label_text(self.lbl_bn_advice, bn.get("advice") or "", "bn_advice")
 
         # ---- 顶部横幅 + 病历卡：严格顿挫判定（改进建议书 五）----
         # 【v1.0.0 修「StutterTriage 自己卡住」】inspect() 结尾的会话级归因是
@@ -819,21 +848,57 @@ class StutterTriageWindow(StutterTriageWindowBase):
     # 诊断
     # ================================================================
     def _update_data_source_banner(self):
-        """数据源判定 + 模拟水印（覆盖基类：颜色改为**实时**读主题）"""
+        """数据源判定 + 模拟水印（覆盖基类：颜色改为**实时**读主题）
+
+        v1.2.0 P1-3：数据源不变时跳过 setText/setStyleSheet（原来每 tick
+        各写一次）；水印显隐与位置只在数据源变化时改。
+        主题切换后 _ds_banner_key 在 _apply_theme 里清掉，下个 tick 按新主题重写。
+        """
         try:
             src = detect_data_source(self.pm_bridge, offline=self._offline_mode)
             self._data_source = src
-            color = datasource_color(src)
-            self.lbl_data_source.setText(DATA_SOURCE_LABEL.get(src, src))
-            self.lbl_data_source.setStyleSheet(
-                "color: %s; font-size: 10px; font-weight: bold;" % color)
-            wm = getattr(self, "_sim_watermark", None)
-            if wm is not None:
-                wm.setVisible(src == DATA_SOURCE_SIM)
-                if src == DATA_SOURCE_SIM:
-                    self._position_watermark()
+            if src != getattr(self, "_ds_banner_key", None):
+                self._ds_banner_key = src
+                color = datasource_color(src)
+                self.lbl_data_source.setText(DATA_SOURCE_LABEL.get(src, src))
+                self.lbl_data_source.setStyleSheet(
+                    "color: %s; font-size: 10px; font-weight: bold;" % color)
+                wm = getattr(self, "_sim_watermark", None)
+                if wm is not None:
+                    show = src == DATA_SOURCE_SIM
+                    if bool(wm.isVisible()) != show:
+                        wm.setVisible(show)
+                    if show:
+                        self._position_watermark()
         except Exception as ex:
             DIAG.report("_update_data_source_banner", ex)
+
+    def _set_label_text(self, widget, text, key, tooltip=None):
+        """值变了才写：同一 key 的文本不变时跳过 setText/setToolTip。
+
+        v1.2.0 P1-3：瓶颈区 4 个 label 每 tick 都调这里。只比文本，
+        不碰样式表 —— 颜色由主题切换路径（_restyle_static_labels）负责，
+        所以这里不需要主题切换失效逻辑。
+        """
+        cache = getattr(self, "_label_text_cache", None)
+        if cache is None:
+            cache = self._label_text_cache = {}
+        text = "" if text is None else str(text)
+        if cache.get(key) != text:
+            cache[key] = text
+            try:
+                widget.setText(text)
+            except Exception:
+                pass
+        if tooltip is not None:
+            tip = "" if tooltip is None else str(tooltip)
+            tip_key = key + ":tip"
+            if cache.get(tip_key) != tip:
+                cache[tip_key] = tip
+                try:
+                    widget.setToolTip(tip)
+                except Exception:
+                    pass
 
     def _banner_qss(self, edge, border=None):
         th = CURRENT_THEME
@@ -865,13 +930,12 @@ class StutterTriageWindow(StutterTriageWindowBase):
         for card in (self.card_avg, self.card_max, self.card_min, self.card_drop):
             card.set_value("--", "")
         self.badge.set_grade("-", "等待数据")
-        self.lbl_bottleneck.setText("等数据…")
-        self.lbl_bottleneck.setToolTip("")
+        self._set_label_text(self.lbl_bottleneck, "等数据…", "bottleneck", tooltip="")
         self.bn_bar.set_state(0.0, 0.0, "unknown")
-        self.lbl_bn_advice.setText("")
+        self._set_label_text(self.lbl_bn_advice, "", "bn_advice")
         try:
-            self.lbl_cpu_num.setText("CPU --%")
-            self.lbl_gpu_num.setText("显卡 --%")
+            self._set_label_text(self.lbl_cpu_num, "CPU --%", "cpu_num")
+            self._set_label_text(self.lbl_gpu_num, "显卡 --%", "gpu_num")
         except Exception:
             pass
 
@@ -1109,6 +1173,11 @@ class StutterTriageWindow(StutterTriageWindowBase):
             self._apply_global_stylesheet()
             self.fps_chart.apply_theme(theme)
             self._restyle_static_labels()
+            # v1.2.0 P1-3：主题切换后上面直接改过徽章/数据源标签的样式表，
+            # 去重缓存随之失效，下个 tick 按新主题重写（否则会一直沿用旧色）。
+            self._engine_badge_text = None
+            self._engine_badge_css = None
+            self._ds_banner_key = None
             self._restyle_chart()
             # v1.0.0：主题下拉框跟随（自定义背景色 / 预览脚本 / 测试等
             # 不走 combo 回调的路径，否则下拉框会残留旧主题名）
@@ -1175,6 +1244,8 @@ class StutterTriageWindow(StutterTriageWindowBase):
         try:
             self.diag_card.restyle()
             self.bn_bar.update()
+            # v1.2.0：段位徽章去重后 set_grade 可能跳过 update，换肤本身刷一次
+            self.badge.update()
         except Exception:
             pass
         try:
@@ -1209,7 +1280,9 @@ class StutterTriageWindow(StutterTriageWindowBase):
     # --------------------------------------------------------------------------
     # 用户的真实下一步往往不是「再点一个按钮看曲线」，而是「拿着数据去问 AI」。
     # 所以这里把两件事合成一次点击：
-    #   ① 把当前会话导出成桌面 CSV（复用 _write_record_csv 的 32 列，含 WallClock）；
+    #   ① 【v1.2.0 P0-5 已取消落盘】不再先把全量帧导出成桌面 CSV ——
+    #      aiask.build_prompt 只是字符串拼装，_collect_ai_data() 给的内存统计
+    #      摘要已足够；想导出逐帧 CSV 请点「导出 CSV」。
     #   ② 弹出窗口，里面是一段**要求 AI 扮演 Windows 性能专家**的提示词（可一键复制）。
     # 关键点：提示词里写死了「按证据强度排序 / 给可执行步骤 / 指出不可判定项 / 矛盾要点明」，
     # 否则 AI 只会给一堆泛泛的「关闭后台程序」。
@@ -1322,7 +1395,13 @@ class StutterTriageWindow(StutterTriageWindowBase):
         }
 
     def _on_ask_ai(self):
-        """一键问 AI：导出 CSV 到桌面 + 弹出可复制的专家提示词窗口。"""
+        """一键问 AI：直接用内存里的统计摘要生成专家提示词，不再先落盘。
+
+        【v1.2.0 P0-5】旧流程每次点击都先把全量帧导出成桌面 CSV 再读盘，
+        点一次就卡一次 UI；aiask.build_prompt 只是字符串拼装，
+        _collect_ai_data() 给的已经是算好的统计摘要，不需要经过磁盘。
+        想导出逐帧 CSV 请点「导出 CSV」（那条路仍在 base_window 里）。
+        """
         data = self._collect_ai_data()
         if not data:
             QMessageBox.information(
@@ -1331,19 +1410,9 @@ class StutterTriageWindow(StutterTriageWindowBase):
                 "请先点「▶ 开始采集」，复现卡顿 10~30 秒后再点「🤖 一键问 AI」。")
             return
 
+        prompt = aiask.build_prompt(data)
+        short = aiask.short_sentences(data)
         csv_path = ""
-        try:
-            path = os.path.join(aiask.desktop_dir(), aiask.report_filename())
-            self._write_record_csv(path)
-            csv_path = path
-        except Exception as ex:
-            DIAG.report("_on_ask_ai.export", ex)
-            QMessageBox.warning(
-                self, "CSV 导出失败",
-                "逐帧 CSV 没能写到桌面（%s）。\n提示词照常生成，可先复制提问。" % ex)
-
-        prompt = aiask.build_prompt(data, csv_path)
-        short = aiask.short_sentences(data, csv_path)
         try:
             dlg = AskAiDialog(self)
             dlg.set_content(prompt, short, csv_path)

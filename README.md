@@ -3,7 +3,7 @@
 **Windows 游戏卡顿（掉帧）一站式体检台**
 把「帧率掉了」翻译成一句人话，再给你一招解决建议。
 
-![version](https://img.shields.io/badge/version-1.1.3-2ea043)
+![version](https://img.shields.io/badge/version-1.2.0-2ea043)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 
@@ -34,7 +34,7 @@
 
 1. **右键 exe → 以管理员身份运行**，点左侧「▶ 开始采集」。
 2. 切回游戏，复现你感觉卡的那 10~30 秒（切屏/加载卡顿也一并录进去）。
-3. 回到 StutterTriage：看横幅那一句人话结论；点「🤖 一键问 AI」导出 CSV + 专家提示词，
+3. 回到 StutterTriage：看横幅那一句人话结论；点「🤖 一键问 AI」直接生成专家提示词，
    交给 ChatGPT / DeepSeek / Kimi 做根因排序。
 
 > 没有游戏在画时只会显示硬件心跳，不会画出假曲线；全屏独占游戏（如 GTA5）常以
@@ -45,7 +45,7 @@
 - **帧时间体检**：FPS、1% Low、0.1% Low、帧耗时 P99，实时曲线可缩放
 - **卡顿归因**：把尖峰拆成 12 个维度（显存溢出、CPU 单核拥堵、降频、着色器编译、内存交换、磁盘排队等），给出一句话结论和一招建议
 - **内存-磁盘交换证据链**：用页面文件、硬缺页、磁盘延迟、DWM 占用互相印证，明确回答「这次卡顿是不是内存交换」
-- **一键问 AI**：导出体检数据（CSV）并生成可直接复制的提示词，交给 ChatGPT / DeepSeek / Kimi 做根因分析
+- **一键问 AI**：直接用内存里的体检摘要生成可直接复制的提示词，交给 ChatGPT / DeepSeek / Kimi 做根因分析（CSV 导出改为独立操作，走后台线程，不再每次问 AI 都先落盘）
 - **悬浮窗与多选游戏**：游戏内置顶显示状态，可同时选择多个进程，全屏独占游戏也能手动添加
 - **多套皮肤**：浅色、深色、深空、HUD、CapFrameX，支持热切换
 

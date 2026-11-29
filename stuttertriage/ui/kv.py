@@ -58,6 +58,9 @@ class KeyChip(QLabel):
         self.restyle()
 
     def setText(self, text):        # noqa: N802 —— Qt 命名
+        # v1.2.0 P1-3：文本没变不重写（每 tick 的 set_value 都会经过这里）
+        if text == self.text():
+            return
         super().setText(text)
         if not text:
             self.setVisible(False)
@@ -67,11 +70,16 @@ class KeyChip(QLabel):
 
     def restyle(self, theme=None):
         th = theme or T.CURRENT_THEME
-        self.setStyleSheet(
-            "QLabel { background-color: %s; color: %s;"
-            " font-size: %dpx; font-weight: bold;"
-            " border-radius: 4px; padding: 1px 6px; }"
-            % (th.key_bg, th.key_fg, self._size))
+        # v1.2.0 P1-3：样式表内容没变不重设（setStyleSheet 会触发整棵子树重绘）；
+        # 主题切换时颜色变了 → 内容变了 → 自然重刷，强制重刷路径仍在。
+        css = ("QLabel { background-color: %s; color: %s;"
+               " font-size: %dpx; font-weight: bold;"
+               " border-radius: 4px; padding: 1px 6px; }"
+               % (th.key_bg, th.key_fg, self._size))
+        if css == getattr(self, "_chip_css", None):
+            return
+        self._chip_css = css
+        self.setStyleSheet(css)
 
 
 class KVRow(QWidget):
@@ -101,6 +109,11 @@ class KVRow(QWidget):
         lay.addWidget(self.lbl_value, 0, Qt.AlignmentFlag.AlignVCenter)
         if min_height:
             self.setMinimumHeight(int(min_height))
+        # v1.2.0 P1-3：去重缓存（值/角色/样式表内容）；主题切换时颜色变了，
+        # _paint_value 算出的 css 随之变 → 自然重刷，不用单独的强制路径。
+        self._last_text = None
+        self._last_role = None
+        self._value_css = None
         self.restyle()
 
     # ------------------------------------------------------------------ 对外
@@ -111,9 +124,15 @@ class KVRow(QWidget):
         return self.chip.text()
 
     def set_value(self, text, role=None):
-        if role is not None:
-            self._role = role
-        self.lbl_value.setText("—" if text is None else str(text))
+        # v1.2.0 P1-3：值和角色都没变 → 一个字都不写（30Hz 下每 tick 都调这里）
+        new_text = "—" if text is None else str(text)
+        new_role = role if role is not None else self._role
+        if new_text == self._last_text and new_role == self._last_role:
+            return
+        self._last_text = new_text
+        self._last_role = new_role
+        self._role = new_role
+        self.lbl_value.setText(new_text)
         self._paint_value()
 
     def value_text(self):
@@ -127,9 +146,12 @@ class KVRow(QWidget):
     def _paint_value(self, theme=None):
         th = theme or T.CURRENT_THEME
         col = value_color(th, self._role)
-        self.lbl_value.setStyleSheet(
-            "font-size: %dpx; font-weight: %s; color: %s;"
-            % (self._size, "bold" if self._bold else "normal", col))
+        css = ("font-size: %dpx; font-weight: %s; color: %s;"
+               % (self._size, "bold" if self._bold else "normal", col))
+        if css == self._value_css:
+            return
+        self._value_css = css
+        self.lbl_value.setStyleSheet(css)
 
 
 class KVGrid(QWidget):
@@ -187,13 +209,17 @@ class KVPanel(QFrame):
         self.grid = KVGrid()
         lay.addWidget(self.grid)
         lay.addStretch(1)
+        self._panel_css = None
         self.restyle()
 
     def restyle(self, theme=None):
         th = theme or T.CURRENT_THEME
-        self.setStyleSheet(
-            "QFrame#KvPanel { background-color: %s; border: 1px solid %s;"
-            " border-radius: 8px; }" % (th.panel2, th.border))
+        # v1.2.0 P1-3：内容没变不重设样式表；主题切换时颜色变了自然重刷。
+        css = ("QFrame#KvPanel { background-color: %s; border: 1px solid %s;"
+               " border-radius: 8px; }" % (th.panel2, th.border))
+        if css != self._panel_css:
+            self._panel_css = css
+            self.setStyleSheet(css)
         self.grid.restyle(th)
 
 

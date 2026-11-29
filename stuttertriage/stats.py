@@ -28,6 +28,8 @@ import math
 
 import numpy as np
 
+from .timing import timed
+
 # 注意：本模块**不**再用 utils.human_size —— 显存容量文案统一走 _gb_text（1 位小数 GB），
 # 与改进建议书二.3 的格式逐字一致（human_size 是 2 位小数且会输出 KB/B）。
 
@@ -298,9 +300,13 @@ def count_severe_drop(flags, fps):
     return int(arr.sum())
 
 
+@timed("window_stats")
 def window_stats(frames, window=STAT_WINDOW):
     """
     返回四大帧数卡的原始数据。
+
+    【v1.2.0 计时埋点】@timed("window_stats")：默认关闭，环境变量
+    STUTTERTRIAGE_TIMING=1 才开启；只加装饰器，不改任何逻辑。
 
     frames : 已过滤到目标进程的 FrameRecord 序列（时间升序）
     返回 dict（**保留原有全部键**）：

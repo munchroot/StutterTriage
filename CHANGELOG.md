@@ -5,6 +5,26 @@
 
 ---
 
+## v1.2.0 · 性能优化（计时埋点 + P0/P1 优化）
+
+> 先跑分再动手：新增计时埋点（默认关闭），再做 P0/P1 优化。诊断口径不变，名字仍叫 StutterTriage。
+
+### 新增
+- **计时埋点**：新增 `stuttertriage/timing.py`，给 `inspect` / `window_stats` / `update_series` / `assemble` / `_refresh_processes` 加轻量耗时统计；默认关闭，环境变量 `STUTTERTRIAGE_TIMING=1` 才开启，统计写进现有诊断日志。
+
+### 优化
+- **会话归因增量计算（P0-1）**：`session_correlations` 改走增量尖峰索引，只遍历尖峰帧而非全部 10 万帧；一次 `inspect` 内 swap 证据按帧缓存，`sample` 调用由 2×尖峰数降到 1×。
+- **主曲线增量刷新（P0-2）**：曲线刷新 33ms → 100ms 且只在有新帧时刷新；增量追加 + 平滑/顿挫判定只算新增帧；Y 轴只在变化超 5% 时重设；`_update_gradient` 双触发改为 `blockSignals` 只触发一次。
+- **帧列表少复制（P0-3）**：统计层直读 numpy 环形镜像；新增 `tail_frames` / `game_frames_tail` 尾部 API；多选合并排序结果缓存。`visible_frames` / `game_frames` 仍返回新列表（调用方有切片等 list 语义），省掉的是重复排序与全量迭代。
+- **CSV 导出后台化（P0-5）**：导出改后台线程流式写盘，写完回 UI 线程提示，导出期间按钮置灰；「问 AI」不再先落盘，直接用内存统计生成提示词，即点即出。
+- **UI 写操作去重（P1-3）**：值变了才 `setText` / `setStyleSheet` / `update()`，主题切换时强制重刷。
+- **透明度滑杆防抖（P1-5）**：拖动时只改内存与悬浮窗透明度不落盘，松开立即保存一次，键盘改值 300ms 防抖后保存。
+
+### 测试
+- 新增 `tests/test_v120_analysis.py`、`tests/test_v120_ui.py`、`tests/test_v120_export.py`：钉住 12 维归因口径、增量与全量结果一致、后台导出与同步导出逐字节一致；`tests/test_aiask.py` 的端到端用例同步改成“问 AI 不落盘”。
+
+---
+
 ## v1.1.3 · 六项体验修复（全屏置顶 / 灰字 / 抽动 / exe 选择 / 采集指引 / 按钮文案）
 
 > 对应六条用户实测反馈，全部为修复与打磨，诊断口径不变。
