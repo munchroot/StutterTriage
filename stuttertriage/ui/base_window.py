@@ -1657,10 +1657,10 @@ class StutterTriageWindowBase(QMainWindow):
             pass
 
     # ==========================================================================
-    # v1.1.2 设置页重构（FlClash 风格卡片）
+    # v1.1.2 设置页重构（卡片化）
     # --------------------------------------------------------------------------
-    # 用户反馈：「设置里各种选项 UI 美观一点，参考 FlClash」。
-    # FlClash 的设置页规律很简单，照抄就行：
+    # 用户反馈：「设置里各种选项 UI 美观一点」。
+    # 设置页卡片的规律很简单：
     #   ① 每一组设置 = 一张圆角卡片，卡片有标题 + 一行说明；
     #   ② 卡片内每项 = 一行「左边标签(+灰色小字说明) / 右边控件」，右对齐；
     #   ③ 开关用胶囊式 indicator，拖动项用滑杆，不在卡片里堆边框和分割线。
@@ -1690,7 +1690,7 @@ class StutterTriageWindowBase(QMainWindow):
         return card, box
 
     def _settings_row(self, parent_layout, label, widget, desc="", key=""):
-        """卡片内的一行：左「标签 + 小字说明」，右控件（FlClash 的行式布局）"""
+        """卡片内的一行：左「标签 + 小字说明」，右控件"""
         row = QHBoxLayout()
         row.setSpacing(12)
         left = QVBoxLayout()
@@ -1747,7 +1747,7 @@ class StutterTriageWindowBase(QMainWindow):
 
     def _build_settings_tab(self):
         """
-        设置页（v1.1.2：FlClash 风格卡片）。
+        设置页（v1.1.2：卡片化）。
 
         结构：
           外观 / 悬浮窗 / 各归因维度阈值（每组一张卡）/ 阈值保存 /
