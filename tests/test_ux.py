@@ -255,6 +255,10 @@ class TestDataSource(unittest.TestCase):
                 def __init__(self):
                     self.frames = [F.FrameRecord(1, 0.0, 1000.0, "Game.exe", 1, 16.6, 10.0, 5.0)]
                     self.baseline = F.FrameStore().baseline
+                    # P0-5 导出冻结快照视图，直接读这三个属性，须与 FrameStore 的初始值一致
+                    self._snap_by_seq = {}
+                    self._snap_ts = []
+                    self._snap_seq = []
 
                 def snapshot_for(self, seq):
                     return None
